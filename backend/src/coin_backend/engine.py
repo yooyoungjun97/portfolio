@@ -19,7 +19,7 @@ from coin_backend import candles, db, live, upbit
 from coin_backend.backtest import Candle
 
 WS_URL = "wss://api.upbit.com/websocket/v1"
-RECV_TIMEOUT = 60  # 이 시간 동안 시세가 없으면 끊긴 것으로 보고 재연결 (BTC·ETH는 체결이 끊이지 않는다)
+RECV_TIMEOUT = 60  # 이 시간 동안 시세가 없으면 끊긴 것으로 보고 재연결 (대상 종목은 모두 체결이 끊이지 않는다)
 MAX_BACKOFF = 60
 TICK_INTERVAL = 1.0  # 틱 처리 최소 간격(초)
 CANDLE_RETRY = timedelta(seconds=10)

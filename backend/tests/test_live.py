@@ -28,11 +28,12 @@ def http_error(status, name="invalid", message="거절"):
 
 
 class FakeBroker:
-    """업비트 흉내: 시장가 주문을 현재가에 즉시 체결. price·btc = KRW-BTC, eth_price·eth = KRW-ETH."""
+    """업비트 흉내: 시장가 주문을 현재가에 즉시 체결. price·btc = KRW-BTC, eth_price·eth = KRW-ETH (SOL·XRP도 eth_price로 체결)."""
 
     def __init__(self, krw=1_000_000.0, btc=0.0, price=100_000_000.0, eth_price=5_000_000.0):
         self.krw, self.btc, self.price = krw, btc, price
         self.eth, self.eth_price = 0.0, eth_price
+        self.sol = self.xrp = 0.0
         self.tests, self.orders, self.by_id = [], [], {}
         self.fail_test = self.fail_order = None
         self.fill = True  # False면 주문은 생기지만 응답이 끊긴 것처럼 (네트워크 오류)
@@ -40,7 +41,8 @@ class FakeBroker:
     def get_balances(self):
         return [{"currency": "KRW", "balance": str(self.krw), "locked": "0", "avg_buy_price": "0"},
                 {"currency": "BTC", "balance": str(self.btc), "locked": "0", "avg_buy_price": "0"},
-                {"currency": "ETH", "balance": str(self.eth), "locked": "0", "avg_buy_price": "0"}]
+                *({"currency": c.upper(), "balance": str(getattr(self, c)), "locked": "0", "avg_buy_price": "0"}
+                  for c in ("eth", "sol", "xrp"))]
 
     def test_order(self, body):
         self.tests.append(body)
@@ -111,12 +113,12 @@ def candles_from(closes):
 
 def test_signal_golden_and_dead_cross():
     flat = [100.0] * 25
-    up = candles_from(flat[:-1] + [130])  # 마지막 완성 봉에서 5일선이 20일선 위로
+    up = candles_from(flat[:-1] + [130])  # 마지막 완성 봉에서 3일선이 10일선 위로
     assert live.signal(up, "now", 1) == (True, False)
-    down = candles_from([100.0] * 20 + [120] * 5 + [10])  # 위에 있던 5일선이 아래로
+    down = candles_from([100.0] * 20 + [120] * 5 + [10])  # 위에 있던 3일선이 아래로
     assert live.signal(down, "now", 1) == (False, True)
     assert live.signal(candles_from(flat), "now", 1) == (False, False)
-    assert live.signal(candles_from(flat[:10]), "now", 1) == (False, False)  # 데이터 부족
+    assert live.signal(candles_from(flat[:5]), "now", 1) == (False, False)  # 데이터 부족
 
 
 # ---- 운용 자금 상한 ----
@@ -135,7 +137,7 @@ def test_buy_amount_fixed_mode_caps():
 def test_buy_all_mode_order_body(conn):
     b = FakeBroker(krw=1_000_000)
     acts = trader(conn, b).on_tick(b.price, T0, True, False, BAR)
-    assert acts == ["KRW-BTC 이동평균 상향 돌파 (5일선 > 20일선) — 시장가 매수"]
+    assert acts == ["KRW-BTC 이동평균 상향 돌파 (3일선 > 10일선) — 시장가 매수"]
     body = b.orders[0]
     assert {k: body[k] for k in ("market", "side", "ord_type", "price")} == {
         "market": "KRW-BTC", "side": "bid", "ord_type": "price", "price": "999000"}  # 원화 잔고 전액(99.9%)
@@ -196,7 +198,7 @@ def test_strategy_sell_on_dead_cross(conn):
     t = trader(conn, b)
     t.on_tick(b.price, T0, True, False, BAR)
     acts = t.on_tick(b.price, T0 + timedelta(days=1), False, True, NEXT_BAR)
-    assert acts == ["KRW-BTC 이동평균 하향 돌파 (5일선 < 20일선) — 전량 매도"] and t.position() is None
+    assert acts == ["KRW-BTC 이동평균 하향 돌파 (3일선 < 10일선) — 전량 매도"] and t.position() is None
 
 
 # ---- 일일 손실 한도 ----
@@ -487,7 +489,7 @@ def test_jwt_query_hash_matches_upbit_spec(monkeypatch):
     assert "query_hash" not in jwt.decode(real_auth()["Authorization"][7:], "x" * 64, algorithms=["HS512"])
 
 
-# ---- 다중 종목 (KRW-BTC, KRW-ETH) ----
+# ---- 다중 종목 (KRW-BTC, KRW-ETH, KRW-SOL, KRW-XRP) ----
 
 def eth(conn, b, **cfg):
     return trader(conn, b, market="KRW-ETH", **cfg)
@@ -532,6 +534,24 @@ def test_eth_buys_when_btc_has_no_signal_today(conn):
     b = FakeBroker()
     eth(conn, b).on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": sig(False), "KRW-ETH": sig(True)})
     assert [o["market"] for o in b.orders] == ["KRW-ETH"]
+
+
+def test_four_market_priority_btc_eth_sol_xrp(conn):
+    assert live.MARKETS == ("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP")
+    b = FakeBroker()
+    sol, xrp = trader(conn, b, market="KRW-SOL"), trader(conn, b, market="KRW-XRP")
+    no = {"KRW-BTC": sig(False), "KRW-ETH": sig(False)}
+    # SOL·XRP 동시 신호 → SOL 우선, XRP는 사지 않는다
+    acts = xrp.on_tick(b.eth_price, T0, True, False, BAR, signals={**no, "KRW-SOL": sig(True), "KRW-XRP": sig(True)})
+    assert "KRW-SOL 우선" in acts[0] and b.orders == []
+    # ETH 신호가 있으면 SOL도 양보 (BTC > ETH > SOL)
+    acts = sol.on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": sig(False), "KRW-ETH": sig(True)})
+    assert "KRW-ETH 우선" in acts[0] and b.orders == []
+    # 앞 순위 세 종목에 신호가 없으면 XRP가 원화 전액으로 산다
+    xrp.on_tick(b.eth_price, T0, True, False, BAR, signals={**no, "KRW-SOL": sig(False), "KRW-XRP": sig(True)})
+    assert [(o["market"], o["price"]) for o in b.orders] == [("KRW-XRP", "999000")]
+    acts = sol.on_tick(b.eth_price, T0, True, False, BAR, signals={**no, "KRW-SOL": sig(True)})
+    assert acts == ["KRW-XRP 보유 중 — KRW-SOL 매수 신호 무시"]
 
 
 def test_daily_loss_limit_is_account_wide(conn):
@@ -629,7 +649,8 @@ def test_engine_trades_both_markets_independently(tmp_db):
 
 def test_api_status_per_market(api):
     s = api.get("/api/live/status").json()
-    assert [m["market"] for m in s["markets"]] == ["KRW-BTC", "KRW-ETH"]
+    assert [m["market"] for m in s["markets"]] == ["KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP"]
+    assert s["rules"]["ma"] == {"short": 3, "long": 10}
     assert "allocation" not in s["config"] and all(m["position"] is None for m in s["markets"])
 
 

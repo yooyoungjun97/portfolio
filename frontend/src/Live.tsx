@@ -33,6 +33,7 @@ type Status = {
   orders: Order[]
   logs: { created_at: string; level: string; message: string }[]
   confirm_phrase: string
+  rules: { markets: string[]; unit: string; ma: { short: number; long: number } }
 }
 
 const REFRESH_MS = 3_000
@@ -54,7 +55,8 @@ async function call(path: string, method = 'GET', body?: unknown): Promise<Statu
 }
 
 const budgetText = (c: Config) => (c.budget_mode === 'all' ? '원화 잔고 전액 (99.9%)' : `고정 ${won(c.trade_budget_krw)}까지`)
-const RULE = '한 번에 한 종목만 보유 · 먼저 매수 신호가 난 종목에 운용 자금 전부 · 같은 날 동시 신호면 BTC 우선'
+const ruleText = (s: Status) =>
+  `종목별 일봉 ${s.rules.ma.short}/${s.rules.ma.long} 이동평균 교차 · 한 번에 한 종목만 보유 · 먼저 매수 신호가 난 종목에 운용 자금 전부 · 같은 날 동시 신호면 ${s.rules.markets.map((m) => m.replace('KRW-', '')).join(' > ')} 우선`
 const signalText = (m: Market) => (!m.signal ? '–' : m.signal.entry ? '매수' : m.signal.exit ? '매도' : '없음')
 
 export default function LivePanel() {
@@ -92,7 +94,7 @@ export default function LivePanel() {
   const enable = () => {
     if (!s) return
     const typed = window.prompt(
-      `실제 돈으로 주문이 나갑니다.\n\n종목 ${s.markets.map((m) => m.market).join(', ')} · 종목별 일봉 5/20 이동평균 교차\n${RULE}\n운용 자금: ${budgetText(s.config)}\n손절 -${s.config.stop_loss_pct}% · 일일 손실 한도 -${s.config.daily_loss_limit_pct}%\n\n계속하려면 '${s.confirm_phrase}'를 입력하세요.`,
+      `실제 돈으로 주문이 나갑니다.\n\n종목 ${s.markets.map((m) => m.market).join(', ')}\n${ruleText(s)}\n운용 자금: ${budgetText(s.config)}\n손절 -${s.config.stop_loss_pct}% · 일일 손실 한도 -${s.config.daily_loss_limit_pct}%\n\n계속하려면 '${s.confirm_phrase}'를 입력하세요.`,
     )
     if (typed === null) return
     run(() => call('/api/live/enable', 'POST', { confirm: typed }))
@@ -122,7 +124,7 @@ export default function LivePanel() {
             )}
             {/* 긴급 정지는 확인 없이 즉시 */}
             <button className="danger" onClick={() => run(() => call('/api/live/kill', 'POST'))} disabled={busy || s.killed}>긴급 정지</button>
-            <span className="note">종목별 일봉 5/20 이동평균 교차 · {RULE} · 운용 자금 {budgetText(s.config)} · 손절 -{s.config.stop_loss_pct}% · 일일 한도 -{s.config.daily_loss_limit_pct}%</span>
+            <span className="note">{ruleText(s)} · 운용 자금 {budgetText(s.config)} · 손절 -{s.config.stop_loss_pct}% · 일일 한도 -{s.config.daily_loss_limit_pct}%</span>
           </div>
           {!s.has_keys && <p className="note">.env에 업비트 키(자산조회·주문하기 권한)가 있어야 켤 수 있습니다.</p>}
           {!s.running && !s.killed && <ConfigForm key={JSON.stringify(s.config)} cfg={s.config} disabled={busy} onSave={(c) => run(() => call('/api/live/config', 'PUT', c))} />}

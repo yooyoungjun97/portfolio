@@ -29,7 +29,7 @@ type Result = {
 }
 type Response = { full: Result; train: Result | null; test: Result | null }
 
-const MARKETS = ['KRW-BTC', 'KRW-ETH']
+const MARKETS = ['KRW-BTC', 'KRW-ETH', 'KRW-SOL', 'KRW-XRP']
 const isoDate = (d: Date) => d.toISOString().slice(0, 10)
 const addDays = (s: string, n: number) => isoDate(new Date(Date.parse(s) + n * 86_400_000))
 const midDate = (a: string, b: string) => isoDate(new Date((Date.parse(a) + Date.parse(b)) / 2))

@@ -1,14 +1,14 @@
 """실거래 매매 규칙과 주문 안전장치. 네트워크는 broker(기본 upbit 모듈)로만 — 테스트는 가짜 broker를 넣는다.
 
 확정 규칙 (뮤즈 설계, 운영자 지시):
-- 종목 KRW-BTC, KRW-ETH. 종목마다 따로 판단한다: 일봉(KST 09:00 시작), 5일선이 20일선을 상향 돌파한 다음 봉부터
+- 종목 KRW-BTC, KRW-ETH, KRW-SOL, KRW-XRP. 종목마다 따로 판단한다: 일봉(KST 09:00 시작), 3일선이 10일선을 상향 돌파한 다음 봉부터
   시장가 매수 (보유 중이면 추가 매수 없음), 하향 돌파한 다음 봉에 전량 시장가 매도.
 - 손절: 종목별 매수 체결 평균가 대비 -3%에 닿으면 즉시 그 종목 전량 시장가 매도 (실시간 시세).
 - 일일 손실 한도는 계좌 전체 기준: 오늘(KST) 전 종목 실현 + 미실현 변화가 운용 자금의 -5%에 닿으면
   그날 모든 종목의 신규 매수·전략 매도 중단 (손절만 유지).
 - 한 번에 한 종목만 보유: 매수 신호가 먼저 온 종목에 원화 잔고 전액(99.9%, 수수료 여유)을 넣는다.
   어느 종목이든 보유 중이면 다른 종목 매수 신호는 무시하고, 보유 종목을 판 뒤에야 다른 종목을 산다.
-  같은 봉(같은 날)에 두 종목 매수 신호가 함께 나면 MARKETS 순서(KRW-BTC)가 우선한다.
+  같은 봉(같은 날)에 여러 종목 매수 신호가 함께 나면 MARKETS 순서(BTC > ETH > SOL > XRP)가 우선한다.
   '고정' 모드면 trade_budget_krw까지만 (잔고의 99.9%도 넘지 않음).
 - 최소 주문 5,000원 미만은 주문하지 않는다.
 
@@ -39,9 +39,9 @@ from coin_backend.backtest import MIN_ORDER_KRW, Candle, signals
 from coin_backend.pnl import FEE_RATE, realized_pnl
 
 KST = ZoneInfo("Asia/Seoul")
-MARKETS = ("KRW-BTC", "KRW-ETH")  # 순서 = 같은 날 동시 매수 신호의 우선순위
+MARKETS = ("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP")  # 순서 = 같은 날 동시 매수 신호의 우선순위
 UNIT = "day"
-MA_PARAMS = {"short": 5, "long": 20}
+MA_PARAMS = {"short": 3, "long": 10}
 ALL_IN_RATIO = 0.999  # 매수는 사용 가능 원화의 99.9%까지 (수수료 0.05% 여유)
 
 ENABLED_KEY = "live_enabled"  # "1"일 때만 주문. 대시보드에서 확인 후 켠다
@@ -122,7 +122,7 @@ def kst_midnight_utc(now: datetime) -> str:
 
 def signal(completed: list[Candle], bar_ts: str, price: float) -> tuple[bool, bool]:
     """(매수, 매도) 신호 — 진행 중인 봉 기준. 백테스트와 같은 signals('ma_cross')로 완성된 봉만 본다:
-    봉 i의 신호 = 봉 i-2 → i-1 종가 사이에 5일선이 20일선을 상향(매수)·하향(매도) 돌파."""
+    봉 i의 신호 = 봉 i-2 → i-1 종가 사이에 단기선(MA_PARAMS)이 장기선을 상향(매수)·하향(매도) 돌파."""
     c = completed + [Candle(bar_ts, price, price, price, price)]
     entry, exit_, _ = signals("ma_cross", c, MA_PARAMS)
     return entry[-1] is not None, exit_[-1] is not None
@@ -473,7 +473,7 @@ class Trader:
             return done
 
         if pos and exit_ and db.get_setting(self.conn, key(SELL_BAR_KEY, self.market)) != bar_ts:
-            reason = f"{self.market} 이동평균 하향 돌파 (5일선 < 20일선) — 전량 매도"
+            reason = f"{self.market} 이동평균 하향 돌파 ({MA_PARAMS["short"]}일선 < {MA_PARAMS["long"]}일선) — 전량 매도"
             self.sell(price, now, reason, mark=(SELL_BAR_KEY, bar_ts))
             done.append(reason)
         elif not pos and entry and db.get_setting(self.conn, key(BUY_BAR_KEY, self.market)) != bar_ts:
@@ -483,13 +483,13 @@ class Trader:
                 return done + [f"{', '.join(held)} 보유 중 — {self.market} 매수 신호 무시"]
             if (wait := self._priority_wait(bar_ts, signals)) is not None:
                 return done + [wait]
-            reason = f"{self.market} 이동평균 상향 돌파 (5일선 > 20일선) — 시장가 매수"
+            reason = f"{self.market} 이동평균 상향 돌파 ({MA_PARAMS["short"]}일선 > {MA_PARAMS["long"]}일선) — 시장가 매수"
             self.buy(now, reason, mark=(BUY_BAR_KEY, bar_ts))
             done.append(reason)
         return done
 
     def _priority_wait(self, bar_ts: str, signals: dict[str, dict | None] | None) -> str | None:
-        """앞 순위 종목(KRW-BTC)이 같은 봉에 아직 처리 안 된 매수 신호를 갖고 있거나, 그 신호를 아직 모르면 양보한다.
+        """앞 순위 종목(MARKETS 순서)이 같은 봉에 아직 처리 안 된 매수 신호를 갖고 있거나, 그 신호를 아직 모르면 양보한다.
         signals가 None이면(엔진 밖 직접 호출) 확인하지 않는다."""
         if signals is None:
             return None
