@@ -30,7 +30,8 @@ const when = (iso: string) => new Date(iso).toLocaleString('ko-KR')
 async function call(path: string, method = 'GET', body?: unknown): Promise<Status> {
   const r = await fetch(path, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    // x-coinbot: 백엔드 CSRF 차단용 필수 헤더 (다른 사이트는 이 헤더를 붙여 보낼 수 없다)
+    headers: method === 'GET' ? undefined : { 'x-coinbot': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   })
   const d = await r.json().catch(() => null)

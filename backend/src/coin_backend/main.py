@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager, closing
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone
@@ -74,13 +75,23 @@ app = FastAPI(title="코인자동매매", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOCAL_HOSTS)
 
 
+# 쓰기 요청을 받아 주는 브라우저 출처 (프론트 dev·preview 서버). 다른 포트의 로컬 페이지도 막는다
+ALLOWED_ORIGINS = set(os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(","))
+CSRF_HEADER = "x-coinbot"  # 실거래 쓰기 요청 필수 헤더 (프론트가 붙인다)
+
+
 @app.middleware("http")
 async def block_cross_site_writes(request: Request, call_next):
-    """CSRF 차단: 다른 사이트가 브라우저를 통해 실거래 활성화·설정 변경을 보내지 못하게 한다.
-    브라우저는 교차 출처 POST/PUT에 Origin을 붙인다 (Origin이 없으면 브라우저 밖 요청)."""
-    origin = request.headers.get("origin")
-    if request.method not in ("GET", "HEAD", "OPTIONS") and origin and httpx.URL(origin).host not in LOCAL_HOSTS:
-        return JSONResponse({"detail": "허용되지 않은 출처"}, status_code=403)
+    """CSRF 차단 (실거래 활성화·긴급 정지·설정 변경이 걸려 있다).
+    1) 브라우저는 교차 출처 POST/PUT에 Origin을 붙인다 → 정확히 허용 목록에 있어야 한다 (Origin 없음 = 브라우저 밖).
+    2) /api/live/* 쓰기는 사용자 정의 헤더 필수 → 다른 출처의 폼은 헤더를 못 붙이고, fetch는 preflight에서
+       막힌다 (CORS 허용 없음)."""
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        if origin is not None and origin not in ALLOWED_ORIGINS:
+            return JSONResponse({"detail": "허용되지 않은 출처"}, status_code=403)
+        if request.url.path.startswith("/api/live/") and request.headers.get(CSRF_HEADER) != "1":
+            return JSONResponse({"detail": f"{CSRF_HEADER} 헤더가 필요합니다"}, status_code=403)
     return await call_next(request)
 
 # 데모 모드 샘플 보유분: (종목, 수량, 평단 대비 현재가 상승률, 시세 조회 실패 시 샘플 현재가)

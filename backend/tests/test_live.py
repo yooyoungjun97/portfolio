@@ -433,7 +433,7 @@ def api(tmp_db, monkeypatch):
     monkeypatch.setattr(main.upbit, "get_prices", lambda ms: {"KRW-BTC": b.price})
     monkeypatch.setattr(main, "engine", Engine(feed=fake_feed([b.price], hold=True),
                                                candle_loader=lambda bar: candles_from([100.0] * 25), broker=b))
-    with TestClient(main.app, base_url="http://localhost") as c:
+    with TestClient(main.app, base_url="http://localhost", headers={"x-coinbot": "1"}) as c:
         yield c
 
 
@@ -455,8 +455,12 @@ def test_api_config_and_csrf(api):
     r = api.put("/api/live/config", json={"budget_mode": "fixed", "trade_budget_krw": 70_000}).json()
     assert r["config"]["budget_mode"] == "fixed" and r["config"]["trade_budget_krw"] == 70_000
     assert api.put("/api/live/config", json={"stop_loss_pct": 0}).status_code == 422  # 손절은 끌 수 없음
-    evil = {"origin": "https://evil.example"}
-    assert api.post("/api/live/enable", json={"confirm": "실거래 시작"}, headers=evil).status_code == 403
+    ok = {"confirm": "실거래 시작"}
+    for origin in ("https://evil.example", "http://localhost:9999", "null"):  # 다른 포트의 로컬 페이지도 차단
+        assert api.post("/api/live/enable", json=ok, headers={"origin": origin}).status_code == 403
+    assert api.post("/api/live/kill", headers={"x-coinbot": ""}).status_code == 403  # 헤더 없는 쓰기 차단
+    r = api.post("/api/live/kill", headers={"origin": "http://localhost:5173"})
+    assert r.status_code == 200 and r.json()["killed"]
 
 
 def test_jwt_query_hash_matches_upbit_spec(monkeypatch):

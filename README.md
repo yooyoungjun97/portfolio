@@ -41,7 +41,7 @@ npm run dev
 - `GET /api/live/status` — 엔진 상태, 신호, 봇 포지션, 최근 주문 20건, 엔진 기록
 - `POST /api/live/enable` `{"confirm": "실거래 시작"}` · `POST /api/live/disable` · `POST /api/live/kill` · `POST /api/live/kill/release` `{"confirm": "정지 해제"}`
 - `PUT /api/live/config` (꺼져 있을 때만) — `{"budget_mode": "all" | "fixed", "trade_budget_krw": 50000, "stop_loss_pct": 3, "daily_loss_limit_pct": 5}`
-- 교차 출처(다른 사이트) POST/PUT은 403
+- CSRF 차단: 브라우저 POST/PUT은 Origin이 허용 목록(`ALLOWED_ORIGINS`, 기본 `http://localhost:5173,http://127.0.0.1:5173`)과 정확히 같아야 하고, `/api/live/*` 쓰기는 `x-coinbot: 1` 헤더가 필수다 (curl로 부를 때도 붙인다). 프론트를 다른 포트로 띄우면 `ALLOWED_ORIGINS`를 바꾼다.
 
 ## 실거래 엔진 (`backend/src/coin_backend/live.py`, `engine.py`)
 
