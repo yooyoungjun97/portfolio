@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 load_dotenv()  # backend/.env
 
@@ -312,21 +312,10 @@ class Confirm(BaseModel):
 
 class LiveConfigUpdate(BaseModel):
     budget_mode: Literal["all", "fixed"] | None = None
-    trade_budget_krw: float | None = Field(None, ge=backtest.MIN_ORDER_KRW, le=1e10)
+    # 하한 10,000원: 5,000원어치를 사면 손절 때 5,000원 미만이 되어 팔 수 없다
+    trade_budget_krw: float | None = Field(None, ge=10_000, le=1e10)
     stop_loss_pct: float | None = Field(None, gt=0, le=20)  # 손절은 끌 수 없다
     daily_loss_limit_pct: float | None = Field(None, gt=0, le=50)
-    allocation: dict[str, float] | None = None  # 종목별 운용 자금 배분 % (예: {"KRW-BTC": 50, "KRW-ETH": 50})
-
-    @field_validator("allocation")
-    @classmethod
-    def check_allocation(cls, v):
-        if v is None:
-            return v
-        if set(v) != set(live.MARKETS):
-            raise ValueError(f"배분은 {', '.join(live.MARKETS)} 모두 지정해야 합니다")
-        if any(x < 0 for x in v.values()) or not 0 < sum(v.values()) <= 100:
-            raise ValueError("배분은 0 이상, 합계는 0 초과 100 이하여야 합니다")
-        return v
 
 
 @app.get("/api/live/status")
@@ -341,7 +330,6 @@ async def live_status():
                 pos, price = tm.position(), view["last_price"]
                 markets.append({
                     "market": m,
-                    "allocation_pct": live.share(t.cfg, m) * 100,
                     "last_price": price,
                     "last_tick_at": view["last_tick_at"],
                     "signal": view["signal"],

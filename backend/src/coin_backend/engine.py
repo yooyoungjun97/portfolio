@@ -168,7 +168,8 @@ class Engine:
                     # 직전 실패 뒤에는 잠시 쉰다 (같은 거절을 초마다 반복하지 않게). 손절과 전략 대기는 따로
                     events = await asyncio.to_thread(self._tick, market, price, now, entry, exit_, bar_ts,
                                                      now >= st["next_stop"], now >= st["next_order"], sync,
-                                                     dict(prices))
+                                                     dict(prices),
+                                                     {m: v["signal"] for m, v in self.markets.items()})
                     view["note"] = events[0] if events else None
                     self.last_events = (events + self.last_events)[:10] if events else self.last_events
                 except live.OrderBlocked as e:
@@ -192,9 +193,10 @@ class Engine:
             self.status["connected"] = False
 
     def _tick(self, market: str, price: float, now: datetime, entry: bool, exit_: bool, bar_ts: str,
-              stop_ok: bool, strategy_ok: bool, sync: bool, prices: dict[str, float]) -> list[str]:
+              stop_ok: bool, strategy_ok: bool, sync: bool, prices: dict[str, float],
+              signals: dict[str, dict | None]) -> list[str]:
         with closing(db.connect()) as conn:
             t = live.Trader(conn, self.broker, market=market)
             if sync and t.position() and t.enabled() and not t.killed():
                 t.sync_position()
-            return t.on_tick(price, now, entry, exit_, bar_ts, stop_ok, strategy_ok, prices)
+            return t.on_tick(price, now, entry, exit_, bar_ts, stop_ok, strategy_ok, prices, signals)

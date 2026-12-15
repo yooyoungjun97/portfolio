@@ -121,19 +121,15 @@ def test_signal_golden_and_dead_cross():
 
 # ---- 운용 자금 상한 ----
 
-def test_buy_amount_all_mode_uses_market_share_of_capital():
-    cfg = live.Config()  # 기본 50/50
-    assert live.buy_amount(cfg, "KRW-BTC", 1_000_000, 1_000_000) == 500_000
-    assert live.buy_amount(cfg, "KRW-ETH", 500_000, 1_000_000) == 499_500  # 몫이 남아도 잔고의 99.9%까지만
-    full = live.Config(allocation={"KRW-BTC": 100, "KRW-ETH": 0})
-    assert live.buy_amount(full, "KRW-BTC", 1_234.5, 1_234.5) == 1_233
-    assert live.buy_amount(full, "KRW-ETH", 1_000_000, 1_000_000) == 0
+def test_buy_amount_all_mode_uses_999_of_balance():
+    assert live.buy_amount(live.Config(), 1_000_000) == 999_000
+    assert live.buy_amount(live.Config(), 1_234.5) == 1_233
 
 
 def test_buy_amount_fixed_mode_caps():
-    cfg = live.Config(budget_mode="fixed", trade_budget_krw=100_000)
-    assert live.buy_amount(cfg, "KRW-BTC", 10_000_000, 10_000_000) == 50_000  # 돈이 더 있어도 상한 × 배분까지만
-    assert live.buy_amount(cfg, "KRW-ETH", 30_000, 10_000_000) == 29_970  # 잔고가 적으면 잔고의 99.9%
+    cfg = live.Config(budget_mode="fixed", trade_budget_krw=50_000)
+    assert live.buy_amount(cfg, 10_000_000) == 50_000  # 돈이 더 있어도 상한까지만
+    assert live.buy_amount(cfg, 30_000) == 29_970  # 잔고가 적으면 잔고의 99.9%
 
 
 def test_buy_all_mode_order_body(conn):
@@ -142,25 +138,25 @@ def test_buy_all_mode_order_body(conn):
     assert acts == ["KRW-BTC 이동평균 상향 돌파 (5일선 > 20일선) — 시장가 매수"]
     body = b.orders[0]
     assert {k: body[k] for k in ("market", "side", "ord_type", "price")} == {
-        "market": "KRW-BTC", "side": "bid", "ord_type": "price", "price": "500000"}  # 50/50 배분의 BTC 몫
+        "market": "KRW-BTC", "side": "bid", "ord_type": "price", "price": "999000"}  # 원화 잔고 전액(99.9%)
     assert "volume" not in body and body["identifier"].startswith("coinbot-")
-    assert b.tests[0]["price"] == "500000"  # 실주문 전에 주문 테스트
+    assert b.tests[0]["price"] == "999000"  # 실주문 전에 주문 테스트
     t = trades(conn)[0]
     assert t["side"] == "buy" and t["is_paper"] == 0 and "이동평균 상향 돌파" in t["reason"]
-    assert t["quantity"] == pytest.approx(500_000 / b.price) and t["fee"] == pytest.approx(500_000 * FEE)
+    assert t["quantity"] == pytest.approx(999_000 / b.price) and t["fee"] == pytest.approx(999_000 * FEE)
     pos = trader(conn, b).position()
     assert pos["avg_buy_price"] == pytest.approx(b.price)
 
 
 def test_fixed_budget_never_exceeded(conn):
     b = FakeBroker(krw=5_000_000)
-    trader(conn, b, budget_mode="fixed", trade_budget_krw=100_000).on_tick(b.price, T0, True, False, BAR)
+    trader(conn, b, budget_mode="fixed", trade_budget_krw=50_000).on_tick(b.price, T0, True, False, BAR)
     assert b.orders[0]["price"] == "50000"
     assert b.krw == pytest.approx(5_000_000 - 50_000 * (1 + FEE))
 
 
 def test_below_min_order_blocked(conn):
-    b = FakeBroker(krw=9_000)  # BTC 몫 4,500원
+    b = FakeBroker(krw=4_000)
     with pytest.raises(live.OrderBlocked, match="최소 주문"):
         trader(conn, b).on_tick(b.price, T0, True, False, BAR)
     assert b.orders == [] and b.tests == []
@@ -179,7 +175,7 @@ def test_stop_loss_minus_3_pct_sells_all_at_market(conn):
     assert acts[0].startswith("손절 -3% 도달 KRW-BTC")
     sell = b.orders[-1]
     assert sell["side"] == "ask" and sell["ord_type"] == "market" and "price" not in sell
-    assert float(sell["volume"]) == pytest.approx(500_000 / 100_000_000, abs=1e-8)
+    assert float(sell["volume"]) == pytest.approx(999_000 / 100_000_000, abs=1e-8)
     assert t.position() is None
     assert trades(conn)[-1]["realized_pnl"] < 0
 
@@ -208,8 +204,8 @@ def test_strategy_sell_on_dead_cross(conn):
 def test_daily_loss_limit_halts_but_stop_loss_still_works(conn):
     b = FakeBroker()
     t = trader(conn, b, stop_loss_pct=15)  # 손절보다 한도가 먼저 닿게
-    t.on_tick(b.price, T0, True, False, BAR)  # 운용 자금 = 1,000,000, BTC 50만원 매수
-    b.price = 89_500_000  # 미실현 ≈ -52,500 → 계좌 -5% 넘음
+    t.on_tick(b.price, T0, True, False, BAR)  # 운용 자금 = 1,000,000
+    b.price = 94_900_000  # 미실현 ≈ -51,000 + 수수료 → -5% 넘음
     acts = t.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR)
     assert acts[0].startswith("일일 손실 한도 -5% 도달") and t.halted(T0)
     n = len(b.orders)
@@ -329,7 +325,7 @@ def test_concurrent_reconcile_records_once(conn, tmp_path):
         th.join()
     with closing(db.connect(path)) as c:
         assert c.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 1
-        assert c.execute("SELECT quantity FROM positions").fetchone()[0] == pytest.approx(500_000 / b.price)
+        assert c.execute("SELECT quantity FROM positions").fetchone()[0] == pytest.approx(999_000 / b.price)
 
 
 def test_phantom_position_cleared_and_tick_continues(conn):
@@ -497,51 +493,59 @@ def eth(conn, b, **cfg):
     return trader(conn, b, market="KRW-ETH", **cfg)
 
 
-def test_other_market_share_is_kept_after_one_buys(conn):
+def test_first_signal_takes_all_and_other_market_is_ignored_while_held(conn):
     b = FakeBroker(krw=1_000_000)
-    trader(conn, b).on_tick(b.price, T0, True, False, BAR)
-    assert b.orders[0]["price"] == "500000"
-    # BTC가 산 뒤 ETH 몫 = (남은 원화 + BTC 매수 원가) × 50%, 단 남은 원화의 99.9%까지 — 25%가 아니라 나머지 절반
-    eth(conn, b).on_tick(b.eth_price, T0, True, False, BAR)  # 같은 봉이어도 종목별 신호 기록은 따로
-    assert b.orders[1]["market"] == "KRW-ETH" and b.orders[1]["price"] == "499250"
-    assert b.krw >= 0 and trader(conn, b).position() is not None and eth(conn, b).position() is not None
-
-
-def test_custom_allocation_70_30(conn):
-    b = FakeBroker(krw=1_000_000)
-    trader(conn, b, allocation={"KRW-BTC": 70, "KRW-ETH": 30}).on_tick(b.price, T0, True, False, BAR)
-    eth(conn, b).on_tick(b.eth_price, T0, True, False, BAR)
-    assert [o["price"] for o in b.orders] == ["700000", "299350"]  # ETH 몫 30만원 < 남은 원화 299,650의 99.9%
-
-
-def test_signals_and_stop_loss_are_per_market(conn):
-    b = FakeBroker()
-    btc, et = trader(conn, b), eth(conn, b)
-    btc.on_tick(b.price, T0, True, False, BAR)
-    assert et.on_tick(b.eth_price, T0, False, False, BAR) == []  # BTC 신호로 ETH를 사지 않는다
-    et.on_tick(b.eth_price, T0, True, False, BAR)
-    b.eth_price *= 0.97  # ETH만 -3%
-    acts = et.on_tick(b.eth_price, T0 + timedelta(minutes=1), False, False, BAR, prices={"KRW-BTC": b.price})
-    assert acts[0].startswith("손절 -3% 도달 KRW-ETH")
+    et, btc = eth(conn, b), trader(conn, b)
+    et.on_tick(b.eth_price, T0, True, False, BAR)  # ETH 신호가 먼저 → 원화 전액
+    assert b.orders[0]["market"] == "KRW-ETH" and b.orders[0]["price"] == "999000"
+    acts = btc.on_tick(b.price, T0 + timedelta(minutes=1), True, False, BAR)  # ETH 보유 중 BTC 신호
+    assert acts == ["KRW-ETH 보유 중 — KRW-BTC 매수 신호 무시"] and len(b.orders) == 1
+    with pytest.raises(live.OrderBlocked, match="보유 중"):
+        btc.buy(T0, "수동")
+    # ETH 하향 돌파로 판 뒤에는 (같은 봉 안이라도 아직 쓰지 않은) BTC 신호로 산다
+    et.on_tick(b.eth_price, T0 + timedelta(minutes=2), False, True, BAR)
+    btc.on_tick(b.price, T0 + timedelta(minutes=3), True, False, BAR)
+    assert [(o["market"], o["side"]) for o in b.orders] == [("KRW-ETH", "bid"), ("KRW-ETH", "ask"), ("KRW-BTC", "bid")]
     assert et.position() is None and btc.position() is not None
-    assert [(o["market"], o["side"]) for o in b.orders] == [("KRW-BTC", "bid"), ("KRW-ETH", "bid"), ("KRW-ETH", "ask")]
-    # ETH 하향 돌파는 BTC를 팔지 않는다
-    assert et.on_tick(b.eth_price, T0 + timedelta(days=1), False, True, NEXT_BAR) == []
-    assert btc.position() is not None
+
+
+def sig(entry, bar=BAR):
+    return {"bar": bar, "entry": entry, "exit": False}
+
+
+def test_same_day_signals_btc_has_priority(conn):
+    b = FakeBroker()
+    et = eth(conn, b)
+    # ETH 틱이 먼저 와도 같은 봉에 BTC 매수 신호가 있으면 BTC 우선
+    acts = et.on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": sig(True), "KRW-ETH": sig(True)})
+    assert "KRW-BTC 우선" in acts[0] and b.orders == []
+    # BTC 신호를 아직 모르면(캔들 미조회) ETH는 기다린다
+    acts = et.on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": None, "KRW-ETH": sig(True)})
+    assert "확인 전" in acts[0] and b.orders == []
+    trader(conn, b).on_tick(b.price, T0, True, False, BAR)  # BTC가 산다
+    acts = et.on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": sig(True), "KRW-ETH": sig(True)})
+    assert acts == ["KRW-BTC 보유 중 — KRW-ETH 매수 신호 무시"]
+    assert [o["market"] for o in b.orders] == ["KRW-BTC"]
+
+
+def test_eth_buys_when_btc_has_no_signal_today(conn):
+    b = FakeBroker()
+    eth(conn, b).on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": sig(False), "KRW-ETH": sig(True)})
+    assert [o["market"] for o in b.orders] == ["KRW-ETH"]
 
 
 def test_daily_loss_limit_is_account_wide(conn):
     b = FakeBroker()
-    btc, et = trader(conn, b, stop_loss_pct=15), eth(conn, b)
-    btc.on_tick(b.price, T0, True, False, BAR)
-    et.on_tick(b.eth_price, T0, True, False, BAR, prices={"KRW-BTC": b.price})
-    # 각 종목 -5.5%: 종목 하나로는 계좌의 -2.75%지만 합치면 -5% 넘음
-    b.price, b.eth_price = b.price * 0.945, b.eth_price * 0.945
-    prices = {"KRW-BTC": b.price, "KRW-ETH": b.eth_price}
-    acts = btc.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR, prices=prices)
+    btc, et = trader(conn, b), eth(conn, b)
+    btc.on_tick(b.price, T0, True, False, BAR)  # 기준 운용 자금 100만원, BTC 전액 매수
+    b.price = 97_000_000  # BTC 손절 → 실현 약 -3.1만원 (-3%, 한도 미달)
+    btc.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR)
+    et.on_tick(b.eth_price, T0 + timedelta(minutes=2), True, False, BAR)  # 남은 원화로 ETH 매수
+    b.eth_price *= 0.975  # ETH -2.5%: 종목 하나로는 손절·한도 모두 미달, 오늘 계좌 합계는 -5% 넘음
+    acts = et.on_tick(b.eth_price, T0 + timedelta(minutes=3), False, False, BAR)
     assert acts[0].startswith("일일 손실 한도 -5% 도달 (계좌 전체")
     n = len(b.orders)
-    et.on_tick(b.eth_price, T0 + timedelta(minutes=2), False, True, BAR, prices=prices)  # 다른 종목도 중단
+    et.on_tick(b.eth_price, T0 + timedelta(minutes=4), False, True, BAR)  # 전략 매도도 중단
     assert len(b.orders) == n and et.position() is not None
 
 
@@ -559,14 +563,14 @@ def test_pending_in_one_market_blocks_other_buys_not_stop_loss(conn):
     et = eth(conn, b)
     unknown = '{"identifier": "x", "side": "bid", "reason": "r", "body": {}}'
     b.by_id["x"] = {"side": "bid", "state": "wait"}
-    db.set_setting(conn, pending_key("KRW-BTC"), unknown)  # BTC 주문 결과 모름 → 원화 잔고 미확정
+    db.set_setting(conn, pending_key("KRW-BTC"), unknown)  # BTC 매수 결과 모름 → 보유 여부·원화 미확정
     with pytest.raises(live.OrderBlocked, match="다른 종목"):
         et.on_tick(b.eth_price, T0, True, False, BAR)
     assert b.orders == []
     db.set_setting(conn, pending_key("KRW-BTC"), "")
     et.on_tick(b.eth_price, T0 + timedelta(minutes=1), True, False, BAR)
-    db.set_setting(conn, pending_key("KRW-BTC"), unknown)
-    b.eth_price *= 0.96  # BTC 주문이 미확인이어도 ETH 손절은 나간다
+    db.set_setting(conn, pending_key("KRW-BTC"), '{"identifier": "x", "side": "ask", "reason": "r", "body": {}}')
+    b.eth_price *= 0.96  # 다른 종목 주문이 미확인이어도 ETH 손절은 나간다
     assert et.on_tick(b.eth_price, T0 + timedelta(minutes=2), False, False, BAR)[0].startswith("손절")
     assert et.position() is None
 
@@ -623,15 +627,10 @@ def test_engine_trades_both_markets_independently(tmp_db):
     assert e.markets["KRW-ETH"]["last_price"] == b.eth_price
 
 
-def test_api_status_per_market_and_allocation(api):
+def test_api_status_per_market(api):
     s = api.get("/api/live/status").json()
     assert [m["market"] for m in s["markets"]] == ["KRW-BTC", "KRW-ETH"]
-    assert s["config"]["allocation"] == {"KRW-BTC": 50, "KRW-ETH": 50}
-    r = api.put("/api/live/config", json={"allocation": {"KRW-BTC": 60, "KRW-ETH": 40}}).json()
-    assert [m["allocation_pct"] for m in r["markets"]] == [60, 40]
-    for bad in ({"KRW-BTC": 80, "KRW-ETH": 30}, {"KRW-BTC": 100}, {"KRW-BTC": -1, "KRW-ETH": 50},
-                {"KRW-BTC": 0, "KRW-ETH": 0}):
-        assert api.put("/api/live/config", json={"allocation": bad}).status_code == 422
+    assert "allocation" not in s["config"] and all(m["position"] is None for m in s["markets"])
 
 
 def test_daily_loss_counts_midnight_gain_of_market_sold_today(conn):
@@ -653,3 +652,46 @@ def test_legacy_day_base_keeps_btc_baseline(conn):
     db.set_setting(conn, live.DAY_BASE_KEY, json.dumps({"date": "2030-01-15", "unrealized": -40_000, "capital": 1e6}))
     live.migrate_legacy_keys(conn)
     assert json.loads(db.get_setting(conn, live.DAY_BASE_KEY))["unrealized"] == {"KRW-BTC": -40_000}
+
+
+def test_engine_same_day_signals_buy_btc_even_if_eth_tick_first(tmp_db):
+    b = FakeBroker()
+    with closing(db.connect()) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+    ticks = [("KRW-ETH", b.eth_price), ("KRW-BTC", b.price)] * 3
+
+    async def go():
+        e = Engine(feed=fake_feed(ticks), candle_loader=golden_cross_candles, broker=b)  # 두 종목 모두 상향 돌파
+        await e.start()
+        await e.task
+        return e
+
+    e = asyncio.run(go())
+    assert [(o["market"], o["side"]) for o in b.orders] == [("KRW-BTC", "bid")]
+    assert b.orders[0]["price"] == "999000"
+    assert "보유 중" in e.markets["KRW-ETH"]["note"]
+
+
+def test_unsellable_dust_does_not_freeze_other_markets(conn):
+    b = FakeBroker(krw=10_000)
+    btc = trader(conn, b)
+    btc.on_tick(b.price, T0, True, False, BAR)  # BTC 9,990원어치
+    b.price = 48_000_000  # -52%: 손절하려 해도 약 4,800원 → 최소 주문 미만
+    acts = btc.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR)
+    assert acts[0].startswith("손절 보류") and btc.position() is None  # 관리에서 제외, 코인은 계좌에 남음
+    assert b.btc > 0
+    b.krw += 100_000  # 입금
+    eth(conn, b).on_tick(b.eth_price, T0 + timedelta(minutes=2), True, False, BAR)
+    assert [o["market"] for o in b.orders] == ["KRW-BTC", "KRW-ETH"]
+
+
+def test_after_same_bar_stop_loss_eth_may_buy_but_btc_not_again(conn):
+    b = FakeBroker()
+    btc, et = trader(conn, b), eth(conn, b)
+    btc.on_tick(b.price, T0, True, False, BAR)
+    b.price = 96_000_000
+    btc.on_tick(b.price, T0 + timedelta(minutes=1), True, False, BAR)  # 손절
+    sigs = {"KRW-BTC": sig(True), "KRW-ETH": sig(True)}
+    assert btc.on_tick(b.price, T0 + timedelta(minutes=2), True, False, BAR, signals=sigs) == []  # 같은 신호 재매수 없음
+    et.on_tick(b.eth_price, T0 + timedelta(minutes=3), True, False, BAR, signals=sigs)  # BTC 신호는 이미 썼음 → ETH 가능
+    assert [(o["market"], o["side"]) for o in b.orders] == [("KRW-BTC", "bid"), ("KRW-BTC", "ask"), ("KRW-ETH", "bid")]
