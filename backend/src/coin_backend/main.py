@@ -1,7 +1,8 @@
 """FastAPI 앱. 조회·백테스트 전용 — 주문 기능은 없다."""
 
+import asyncio
 import logging
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -20,7 +21,40 @@ from coin_backend.pnl import (  # noqa: E402
 )
 
 KST = ZoneInfo("Asia/Seoul")
-app = FastAPI(title="코인자동매매")
+SNAPSHOT_CHECK_SEC = 60  # 오늘(KST) 스냅샷이 없는지 확인하는 간격 → 자정 후 1분 안에 기록
+
+
+def record_snapshot_if_missing() -> bool:
+    """오늘(KST) 실계좌 스냅샷이 없으면 업비트에서 잔고·시세를 받아 기록한다. 기록했으면 True."""
+    if not upbit.has_keys():
+        return False
+    with closing(db.connect()) as conn:
+        today = datetime.now(KST).date().isoformat()
+        if conn.execute("SELECT 1 FROM daily_snapshots WHERE date=? AND is_paper=0", (today,)).fetchone():
+            return False
+        krw, holdings = _live_account()
+        _save_snapshot(conn, krw, holdings)
+        return True
+
+
+async def _snapshot_loop():
+    while True:
+        try:
+            if await asyncio.to_thread(record_snapshot_if_missing):
+                log.info("실계좌 00시 스냅샷 기록")
+        except (httpx.HTTPError, RuntimeError) as e:  # 다음 주기에 다시 시도
+            log.warning("스냅샷 기록 실패: %s", e)
+        await asyncio.sleep(SNAPSHOT_CHECK_SEC)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(_snapshot_loop())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="코인자동매매", lifespan=lifespan)
 # DNS 리바인딩 차단: 외부 사이트가 브라우저를 통해 로컬 API(잔고)를 읽지 못하게 Host를 로컬로 제한
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 log = logging.getLogger(__name__)
@@ -70,7 +104,8 @@ def _demo_dashboard() -> dict:
     )
 
 
-def _live_dashboard(conn) -> dict:
+def _live_account():
+    """(원화, 보유 목록) — 업비트 잔고와 현재가."""
     krw, coins = 0.0, []
     for b in upbit.get_balances():
         qty = float(b["balance"]) + float(b["locked"])  # 주문 대기 포함
@@ -81,7 +116,23 @@ def _live_dashboard(conn) -> dict:
     prices = upbit.get_prices([f"KRW-{c}" for c, *_ in coins])
     # 원화 마켓에 없는 코인(에어드랍 등)은 평가 불가라 제외
     holdings = [Holding(c, q, avg, prices[f"KRW-{c}"]) for c, q, avg in coins if f"KRW-{c}" in prices]
-    unrealized = total_unrealized(holdings)
+    return krw, holdings
+
+
+def _save_snapshot(conn, krw, holdings):
+    """오늘(KST) 스냅샷이 없을 때만 넣고, 오늘 스냅샷 행을 돌려준다."""
+    now = datetime.now(KST)
+    today = now.date().isoformat()
+    conn.execute(
+        "INSERT OR IGNORE INTO daily_snapshots(date,is_paper,total_asset,krw,unrealized_pnl,created_at) VALUES(?,0,?,?,?,?)",
+        (today, total_asset(krw, holdings), krw, total_unrealized(holdings), now.isoformat()),
+    )
+    conn.commit()
+    return conn.execute("SELECT * FROM daily_snapshots WHERE date=? AND is_paper=0", (today,)).fetchone()
+
+
+def _live_dashboard(conn) -> dict:
+    krw, holdings = _live_account()
 
     now = datetime.now(KST)
     midnight_utc = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
@@ -90,14 +141,8 @@ def _live_dashboard(conn) -> dict:
         "SELECT COALESCE(SUM(realized_pnl),0) FROM trades WHERE is_paper=0 AND executed_at >= ?", (midnight_utc,)
     ).fetchone()[0]
 
-    # shortcut: 자정 스케줄러가 없어 오늘 첫 조회 시점 값을 00시 스냅샷으로 저장. 자정 스케줄러 도입 시 교체.
-    today = now.date().isoformat()
-    conn.execute(
-        "INSERT OR IGNORE INTO daily_snapshots(date,is_paper,total_asset,krw,unrealized_pnl,created_at) VALUES(?,0,?,?,?,?)",
-        (today, total_asset(krw, holdings), krw, unrealized, now.isoformat()),
-    )
-    conn.commit()
-    snap = conn.execute("SELECT * FROM daily_snapshots WHERE date=? AND is_paper=0", (today,)).fetchone()
+    # 보통은 서버의 자정 작업이 이미 기록해 두었다. 서버가 자정에 꺼져 있었으면 지금 값이 오늘 기준이 된다.
+    snap = _save_snapshot(conn, krw, holdings)
 
     principal = float(db.get_setting(conn, "principal_krw") or 0)
     return _response(
@@ -210,3 +255,12 @@ def run_backtest(req: BacktestRequest):
         raise HTTPException(400, f"{e} (기간을 확인하세요)") from e
     return {"strategy": req.strategy, "market": req.market, "unit": req.unit, "params": params,
             "full": full, "train": train, "test": test}
+
+
+@app.get("/api/snapshots")
+def snapshots():
+    """실계좌 날짜별 00시 총자산 (자산 추이 그래프용, 오래된 순)."""
+    with closing(db.connect()) as conn:
+        rows = conn.execute("SELECT date, total_asset, krw, unrealized_pnl, created_at FROM daily_snapshots "
+                            "WHERE is_paper=0 ORDER BY date").fetchall()
+        return [dict(r) for r in rows]

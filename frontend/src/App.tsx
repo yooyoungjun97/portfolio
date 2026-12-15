@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import Backtest from './Backtest'
+import Backtest, { EquityChart, type Point } from './Backtest'
 import { pct, price, qty, signedWon, tone, won } from './format'
 
 type Holding = {
@@ -28,6 +28,8 @@ type Dashboard = {
 
 const REFRESH_MS = 10_000
 
+type Snapshot = { date: string; total_asset: number }
+
 export default function App() {
   const [tab, setTab] = useState<'dashboard' | 'backtest'>('dashboard')
   return (
@@ -47,10 +49,17 @@ export default function App() {
 function Dashboard() {
   const [data, setData] = useState<Dashboard | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [snaps, setSnaps] = useState<Snapshot[]>([])
 
   useEffect(() => {
-    const load = () =>
-      fetch('/api/dashboard')
+    const loadSnaps = () =>
+      fetch('/api/snapshots')
+        .then((r) => (r.ok ? r.json() : []))
+        .then(setSnaps)
+        .catch(() => setSnaps([]))
+    const load = () => {
+      loadSnaps()
+      return fetch('/api/dashboard')
         .then(async (r) => {
           if (!r.ok) throw new Error((await r.json().catch(() => null))?.detail ?? `HTTP ${r.status}`)
           return r.json()
@@ -60,6 +69,7 @@ function Dashboard() {
           setError(null)
         })
         .catch((e: Error) => setError(e.message))
+    }
     load()
     const id = setInterval(load, REFRESH_MS)
     return () => clearInterval(id)
@@ -127,6 +137,15 @@ function Dashboard() {
             )}
             <p className="updated">마지막 갱신: {new Date(data.updated_at).toLocaleString('ko-KR')}</p>
           </section>
+
+          <section>
+            <h2>자산 추이 (KST 00시 총자산)</h2>
+            {data.mode === 'demo' ? (
+              <p>데모 모드에서는 기록하지 않습니다. 업비트 키를 설정하면 매일 00시 총자산이 쌓입니다.</p>
+            ) : (
+              <EquityChart curve={assetCurve(snaps, data.total_asset)} initial={snaps[0]?.total_asset ?? data.total_asset} label="총자산" />
+            )}
+          </section>
         </>
       )}
     </>
@@ -143,3 +162,9 @@ function Stat({ label, value, sub, toneOf }: { label: string; value: string; sub
     </div>
   )
 }
+
+// 00시 스냅샷 + 현재 총자산. 점선 기준선 = 첫 기록일 총자산
+const assetCurve = (snaps: Snapshot[], current: number): Point[] => [
+  ...snaps.map((x) => ({ t: x.date, equity: x.total_asset })),
+  { t: '현재', equity: current },
+]

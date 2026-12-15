@@ -73,3 +73,22 @@ def test_migrates_old_snapshot_table(tmp_path):
         rows = [dict(r) for r in c.execute("SELECT * FROM daily_snapshots")]
     assert rows == [{"date": "2026-12-01", "is_paper": 0, "total_asset": 10, "krw": 5, "unrealized_pnl": 1,
                      "created_at": "x"}]
+
+
+def test_snapshot_recorder_once_per_kst_day(client, monkeypatch):
+    calls = []
+    monkeypatch.setattr(upbit, "get_balances", lambda: calls.append(1) or [
+        {"currency": "KRW", "balance": "100000", "locked": "0", "avg_buy_price": "0"},
+        {"currency": "BTC", "balance": "0.01", "locked": "0", "avg_buy_price": "100000000"},
+    ])
+    monkeypatch.setattr(upbit, "get_prices", lambda ms: {"KRW-BTC": 110_000_000})
+    assert not main.record_snapshot_if_missing()  # 키 없음(데모): 기록 안 함
+    monkeypatch.setenv("UPBIT_ACCESS_KEY", "a")
+    monkeypatch.setenv("UPBIT_SECRET_KEY", "s")
+    assert main.record_snapshot_if_missing()
+    assert not main.record_snapshot_if_missing()  # 오늘 것이 있으면 업비트 호출도 안 함
+    assert len(calls) == 1
+    snaps = client.get("/api/snapshots").json()
+    assert len(snaps) == 1 and snaps[0]["total_asset"] == pytest.approx(100_000 + 1_100_000)
+    # 대시보드는 같은 스냅샷을 오늘 기준으로 쓴다
+    assert client.get("/api/dashboard").json()["today_base_at"] == snaps[0]["created_at"]
