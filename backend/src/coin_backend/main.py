@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 
 load_dotenv()  # backend/.env
 
@@ -18,6 +19,8 @@ from coin_backend.pnl import (  # noqa: E402
 
 KST = ZoneInfo("Asia/Seoul")
 app = FastAPI(title="코인자동매매")
+# DNS 리바인딩 차단: 외부 사이트가 브라우저를 통해 로컬 API(잔고)를 읽지 못하게 Host를 로컬로 제한
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 log = logging.getLogger(__name__)
 
 # 데모 모드 샘플 보유분: (종목, 수량, 평단 대비 현재가 상승률, 시세 조회 실패 시 샘플 현재가)

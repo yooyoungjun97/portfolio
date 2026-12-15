@@ -10,7 +10,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.delenv("UPBIT_ACCESS_KEY", raising=False)
     monkeypatch.delenv("UPBIT_SECRET_KEY", raising=False)
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
-    return TestClient(main.app)
+    return TestClient(main.app, base_url="http://localhost")
 
 
 def test_health_demo(client):
@@ -52,3 +52,7 @@ def test_dashboard_live_uses_balances_and_snapshot(client, monkeypatch):
     monkeypatch.setattr(upbit, "get_prices", lambda ms: {"KRW-BTC": 120_000_000})
     d2 = client.get("/api/dashboard").json()
     assert d2["today_pnl"] == pytest.approx(d2["unrealized_pnl"] - d["unrealized_pnl"])
+
+
+def test_foreign_host_rejected(client):
+    assert client.get("/api/health", headers={"host": "evil.example"}).status_code == 400
