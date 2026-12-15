@@ -1,18 +1,20 @@
-"""FastAPI 앱. 조회 전용 — 이 단계에는 주문 기능이 없다."""
+"""FastAPI 앱. 조회·백테스트 전용 — 주문 기능은 없다."""
 
 import logging
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from pydantic import BaseModel, Field
 
 load_dotenv()  # backend/.env
 
-from coin_backend import db, upbit  # noqa: E402  (.env 로드 후 import)
+from coin_backend import backtest, candles, db, upbit  # noqa: E402  (.env 로드 후 import)
 from coin_backend.pnl import (  # noqa: E402
     Holding, eval_amount, rate, today_pnl, total_asset, total_pnl, total_unrealized, unrealized_pnl,
 )
@@ -139,3 +141,72 @@ def _response(*, mode, price_source, krw, holdings, realized_cum, realized_today
             for h in holdings
         ],
     }
+
+
+MAX_DAYS = {"day": 3650, "hour": 730}  # 한 번에 받는 캔들 수 제한 (시간봉 2년 ≈ 업비트 호출 88회)
+
+
+class BacktestRequest(BaseModel):
+    strategy: str
+    market: str = Field("KRW-BTC", pattern=r"^KRW-[A-Z0-9]{1,15}$")
+    unit: Literal["day", "hour"] = "day"
+    start: date
+    end: date  # 포함
+    split_date: date | None = None  # 주면 [start, split) 학습 / [split, end] 검증 구간을 따로 돌린다
+    params: dict[str, float] = {}
+    stop_loss_pct: float = Field(3.0, ge=0, le=50)
+    slippage_pct: float = Field(0.05, ge=0, le=2)
+    position_pct: float = Field(100, ge=1, le=100)
+    initial_krw: float = Field(1_000_000, ge=backtest.MIN_ORDER_KRW, le=1e12)
+
+
+@app.get("/api/strategies")
+def strategies():
+    return {"strategies": [{"id": k} | v for k, v in backtest.STRATEGIES.items()],
+            "common_params": backtest.COMMON_PARAMS}
+
+
+@app.post("/api/backtest")
+def run_backtest(req: BacktestRequest):
+    try:
+        params = backtest.resolve_params(req.strategy, req.params)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if req.start > req.end:
+        raise HTTPException(400, "시작일은 종료일보다 늦을 수 없습니다")
+    if (req.end - req.start).days > MAX_DAYS[req.unit]:
+        raise HTTPException(400, f"기간은 최대 {MAX_DAYS[req.unit]}일입니다")
+    if req.split_date and not req.start < req.split_date <= req.end:
+        raise HTTPException(400, "분할일은 시작일 다음 날부터 종료일 사이여야 합니다")
+
+    def utc(d: date) -> datetime:
+        return datetime.combine(d, time(), UTC)
+
+    step = candles.UNITS[req.unit][1]
+    start, end = utc(req.start), utc(req.end + timedelta(days=1))
+    try:
+        with closing(db.connect()) as conn:
+            series = candles.load(conn, req.market, req.unit,
+                                  start - step * backtest.warmup_bars(req.strategy, params), end)
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(400 if e.response.status_code == 404 else 502, "업비트 캔들 조회 실패") from e
+    except httpx.HTTPError as e:
+        log.warning("업비트 캔들 조회 실패: %s", e)
+        raise HTTPException(502, "업비트 캔들 조회 실패") from e
+
+    kw = dict(initial=req.initial_krw, stop_loss_pct=req.stop_loss_pct,
+              slippage_pct=req.slippage_pct, position_pct=req.position_pct)
+    fmt = candles.TS_FMT
+
+    def period(a: datetime, b: datetime):
+        return backtest.run_period(series, req.strategy, params, a.strftime(fmt), b.strftime(fmt), **kw)
+
+    try:
+        full = period(start, end)
+        train = test = None
+        if req.split_date:
+            train, test = period(start, utc(req.split_date)), period(utc(req.split_date), end)
+    except ValueError as e:  # 해당 구간 캔들 없음
+        raise HTTPException(400, f"{e} (기간을 확인하세요)") from e
+    return {"strategy": req.strategy, "market": req.market, "unit": req.unit, "params": params,
+            "full": full, "train": train, "test": test}

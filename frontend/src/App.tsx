@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react'
+import Backtest from './Backtest'
+import { pct, price, qty, signedWon, tone, won } from './format'
 
 type Holding = {
   currency: string
@@ -26,16 +28,23 @@ type Dashboard = {
 
 const REFRESH_MS = 10_000
 
-const won = (n: number) => `${(Math.round(n) || 0).toLocaleString('ko-KR')}원` // || 0: -0원 방지
-// 1원 미만 코인 대비, 100원 미만 가격은 소수점 표시
-const price = (n: number) => `${n.toLocaleString('ko-KR', { maximumFractionDigits: n < 100 ? 4 : 0 })}원`
-const signedWon = (n: number) => `${n > 0 ? '+' : ''}${won(n)}`
-const pct = (n: number | null) => (n === null ? '–' : `${n > 0 ? '+' : ''}${n.toFixed(2)}%`)
-const qty = (n: number) => n.toLocaleString('ko-KR', { maximumFractionDigits: 8 })
-// 국내 관례: 상승 빨강, 하락 파랑
-const tone = (n: number) => (n > 0 ? 'up' : n < 0 ? 'down' : '')
-
 export default function App() {
+  const [tab, setTab] = useState<'dashboard' | 'backtest'>('dashboard')
+  return (
+    <main>
+      <header>
+        <h1>코인자동매매</h1>
+        <nav className="tabs" aria-label="화면">
+          <button aria-current={tab === 'dashboard' ? 'page' : undefined} onClick={() => setTab('dashboard')}>대시보드</button>
+          <button aria-current={tab === 'backtest' ? 'page' : undefined} onClick={() => setTab('backtest')}>백테스트</button>
+        </nav>
+      </header>
+      {tab === 'dashboard' ? <Dashboard /> : <Backtest />}
+    </main>
+  )
+}
+
+function Dashboard() {
   const [data, setData] = useState<Dashboard | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -57,9 +66,8 @@ export default function App() {
   }, [])
 
   return (
-    <main>
-      <header>
-        <h1>코인자동매매</h1>
+    <>
+      <div className="modebar">
         {data?.mode === 'demo' && (
           <span className="badge demo" role="status">
             데모 모드 — 샘플 데이터 ({data.price_source === 'live' ? '시세는 실시간' : '시세도 샘플'})
@@ -67,7 +75,7 @@ export default function App() {
         )}
         {data?.mode === 'live' && <span className="badge live">실계좌 조회</span>}
         {data?.mode === 'live' && <span className="note">실현 손익은 이 시스템이 기록한 거래만 반영</span>}
-      </header>
+      </div>
 
       {error && <p className="error" role="alert">불러오기 실패: {error}</p>}
       {!data && !error && <p>불러오는 중…</p>}
@@ -121,7 +129,7 @@ export default function App() {
           </section>
         </>
       )}
-    </main>
+    </>
   )
 }
 

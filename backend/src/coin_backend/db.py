@@ -1,4 +1,4 @@
-"""SQLite 스키마 (제안서 7장). candles 테이블은 3단계(백테스트)에서 추가한다."""
+"""SQLite 스키마 (제안서 7장)."""
 
 import os
 import sqlite3
@@ -45,6 +45,18 @@ CREATE TABLE IF NOT EXISTS logs (
     created_at TEXT NOT NULL,
     level      TEXT NOT NULL,
     message    TEXT NOT NULL
+);
+-- 백테스트용 과거 캔들 캐시. unit: 'day' | 'hour'
+CREATE TABLE IF NOT EXISTS candles (
+    market TEXT NOT NULL,
+    unit   TEXT NOT NULL,
+    ts     TEXT NOT NULL,                     -- 캔들 시작 시각 UTC (YYYY-MM-DDTHH:MM:SS)
+    open   REAL NOT NULL,
+    high   REAL NOT NULL,
+    low    REAL NOT NULL,
+    close  REAL NOT NULL,
+    volume REAL NOT NULL,
+    PRIMARY KEY (market, unit, ts)
 );
 """
 

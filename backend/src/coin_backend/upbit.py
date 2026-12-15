@@ -37,10 +37,12 @@ def get_prices(markets: list[str]) -> dict[str, float]:
     return {t["market"]: float(t["trade_price"]) for t in _get("/ticker", {"markets": ",".join(valid)})}
 
 
-def get_candles(market: str, unit: str = "days", count: int = 30) -> list[dict]:
-    """캔들 조회. unit: "days" | "weeks" | "months" | 분봉 숫자("1","3","5","15","30","60","240")."""
+def get_candles(market: str, unit: str = "days", count: int = 30, to: str | None = None) -> list[dict]:
+    """캔들 조회 (최신순, 최대 200개). unit: "days" | "weeks" | "months" | 분봉 숫자("1","3","5","15","30","60","240").
+    to: 이 시각 이전 캔들만 (UTC ISO8601, 예 "2026-01-01T00:00:00Z")."""
     path = f"/candles/{unit}" if unit in ("days", "weeks", "months") else f"/candles/minutes/{unit}"
-    return _get(path, {"market": market, "count": count})
+    params = {"market": market, "count": count} | ({"to": to} if to else {})
+    return _get(path, params)
 
 
 def get_balances() -> list[dict]:
