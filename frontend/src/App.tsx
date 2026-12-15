@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import Backtest, { EquityChart, type Point } from './Backtest'
+import LivePanel from './Live'
 import { pct, price, qty, signedWon, tone, won } from './format'
 
 type Holding = {
@@ -41,7 +42,14 @@ export default function App() {
           <button aria-current={tab === 'backtest' ? 'page' : undefined} onClick={() => setTab('backtest')}>백테스트</button>
         </nav>
       </header>
-      {tab === 'dashboard' ? <Dashboard /> : <Backtest />}
+      {tab === 'dashboard' ? (
+        <>
+          <LivePanel />
+          <Dashboard />
+        </>
+      ) : (
+        <Backtest />
+      )}
     </main>
   )
 }
@@ -77,6 +85,7 @@ function Dashboard() {
 
   return (
     <>
+      <h2>업비트 계좌</h2>
       <div className="modebar">
         {data?.mode === 'demo' && (
           <span className="badge demo" role="status">

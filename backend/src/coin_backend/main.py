@@ -1,21 +1,24 @@
-"""FastAPI 앱. 조회·백테스트 전용 — 주문 기능은 없다."""
+"""FastAPI 앱. 조회·백테스트·실거래 엔진 (주문은 live.py 안전장치를 거쳐서만, 기본 꺼짐)."""
 
 import asyncio
 import logging
 from contextlib import asynccontextmanager, closing
+from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 
 load_dotenv()  # backend/.env
 
-from coin_backend import backtest, candles, db, upbit  # noqa: E402  (.env 로드 후 import)
+from coin_backend import backtest, candles, db, live, upbit  # noqa: E402  (.env 로드 후 import)
+from coin_backend.engine import Engine, EngineError  # noqa: E402
 from coin_backend.pnl import (  # noqa: E402
     Holding, eval_amount, rate, today_pnl, total_asset, total_pnl, total_unrealized, unrealized_pnl,
 )
@@ -47,17 +50,38 @@ async def _snapshot_loop():
         await asyncio.sleep(SNAPSHOT_CHECK_SEC)
 
 
+LOCAL_HOSTS = ["localhost", "127.0.0.1"]
+log = logging.getLogger(__name__)
+engine = Engine()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     task = asyncio.create_task(_snapshot_loop())
+    # 재시작 복원: 실거래가 켜져 있었고 킬 스위치가 꺼져 있으면 엔진을 다시 켠다 (포지션·설정은 DB에 있다)
+    try:
+        await engine.start()
+        log.warning("실거래 엔진 자동 재개")
+    except EngineError as e:
+        log.info("실거래 엔진 시작 안 함: %s", e)
     yield
     task.cancel()
+    await engine.stop()
 
 
 app = FastAPI(title="코인자동매매", lifespan=lifespan)
 # DNS 리바인딩 차단: 외부 사이트가 브라우저를 통해 로컬 API(잔고)를 읽지 못하게 Host를 로컬로 제한
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
-log = logging.getLogger(__name__)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOCAL_HOSTS)
+
+
+@app.middleware("http")
+async def block_cross_site_writes(request: Request, call_next):
+    """CSRF 차단: 다른 사이트가 브라우저를 통해 실거래 활성화·설정 변경을 보내지 못하게 한다.
+    브라우저는 교차 출처 POST/PUT에 Origin을 붙인다 (Origin이 없으면 브라우저 밖 요청)."""
+    origin = request.headers.get("origin")
+    if request.method not in ("GET", "HEAD", "OPTIONS") and origin and httpx.URL(origin).host not in LOCAL_HOSTS:
+        return JSONResponse({"detail": "허용되지 않은 출처"}, status_code=403)
+    return await call_next(request)
 
 # 데모 모드 샘플 보유분: (종목, 수량, 평단 대비 현재가 상승률, 시세 조회 실패 시 샘플 현재가)
 DEMO_HOLDINGS = [("BTC", 0.012, 0.062, 145_000_000), ("ETH", 0.35, -0.031, 5_200_000), ("XRP", 800, 0.12, 3_100)]
@@ -70,7 +94,10 @@ DEMO_UNREALIZED_CHANGE_TODAY = -23_800  # 현재 미실현 − 00시 미실현
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "mode": "live" if upbit.has_keys() else "demo", "order_enabled": False}
+    with closing(db.connect()) as conn:
+        t = live.Trader(conn)
+        order_enabled = upbit.has_keys() and t.enabled() and not t.killed()
+    return {"status": "ok", "mode": "live" if upbit.has_keys() else "demo", "order_enabled": order_enabled}
 
 
 @app.get("/api/dashboard")
@@ -264,3 +291,126 @@ def snapshots():
         rows = conn.execute("SELECT date, total_asset, krw, unrealized_pnl, created_at FROM daily_snapshots "
                             "WHERE is_paper=0 ORDER BY date").fetchall()
         return [dict(r) for r in rows]
+
+
+# ---- 실거래 엔진 ----
+
+class Confirm(BaseModel):
+    confirm: str
+
+
+class LiveConfigUpdate(BaseModel):
+    budget_mode: Literal["all", "fixed"] | None = None
+    trade_budget_krw: float | None = Field(None, ge=backtest.MIN_ORDER_KRW, le=1e10)
+    stop_loss_pct: float | None = Field(None, gt=0, le=20)  # 손절은 끌 수 없다
+    daily_loss_limit_pct: float | None = Field(None, gt=0, le=50)
+
+
+@app.get("/api/live/status")
+async def live_status():
+    def read():
+        with closing(db.connect()) as conn:
+            t = live.Trader(conn)
+            now = datetime.now(UTC)
+            pos = t.position()
+            price = engine.last_price
+            orders = conn.execute("SELECT * FROM trades WHERE is_paper=0 ORDER BY executed_at DESC, id DESC LIMIT 20")
+            logs = conn.execute("SELECT created_at, level, message FROM logs WHERE message LIKE '[실거래]%' "
+                                "ORDER BY id DESC LIMIT 15")
+            return {
+                "has_keys": upbit.has_keys(),
+                "enabled": t.enabled(),
+                "killed": t.killed(),
+                "halted_today": t.halted(now),
+                "running": engine.running,
+                "connected": engine.status["connected"],
+                "reconnects": engine.status["reconnects"],
+                "error": engine.status["error"] or engine.status["ws_error"],
+                "note": engine.status["note"],
+                "last_price": price,
+                "last_tick_at": engine.last_tick_at,
+                "signal": engine.signal,
+                "pending_order": t.pending(),
+                "rules": {"market": live.MARKET, "unit": live.UNIT, "ma": live.MA_PARAMS},
+                "config": asdict(t.cfg),
+                "position": dict(pos) | {
+                    "current_price": price,
+                    "stop_price": pos["avg_buy_price"] * (1 - t.cfg.stop_loss_pct / 100),
+                    "unrealized_pnl": t.unrealized(price) if price else None,
+                } if pos else None,
+                "orders": [dict(r) for r in orders],
+                "logs": [dict(r) for r in logs],
+                "confirm_phrase": live.CONFIRM_PHRASE,
+            }
+    return await asyncio.to_thread(read)
+
+
+@app.post("/api/live/enable")
+async def live_enable(req: Confirm):
+    """실거래 활성화. 확인 문구를 정확히 입력해야 한다."""
+    if req.confirm != live.CONFIRM_PHRASE:
+        raise HTTPException(400, f"확인 문구가 다릅니다: '{live.CONFIRM_PHRASE}'를 입력하세요")
+    if not upbit.has_keys():
+        raise HTTPException(409, "업비트 API 키가 없습니다 (.env)")
+    with closing(db.connect()) as conn:
+        if live.Trader(conn).killed():
+            raise HTTPException(409, "긴급 정지 상태입니다. 먼저 해제하세요")
+        db.set_setting(conn, live.ENABLED_KEY, "1")
+        db.add_log(conn, "warning", "[실거래] 실거래 활성화 (대시보드)")
+    try:
+        await engine.start()
+    except EngineError as e:
+        with closing(db.connect()) as conn:
+            db.set_setting(conn, live.ENABLED_KEY, "0")
+        raise HTTPException(409, str(e)) from e
+    return await live_status()
+
+
+@app.post("/api/live/disable")
+async def live_disable():
+    """실거래 끄기 (정상 정지). 보유분은 그대로 두며, 꺼져 있는 동안은 손절 감시도 없다."""
+    with closing(db.connect()) as conn:
+        db.set_setting(conn, live.ENABLED_KEY, "0")
+        db.add_log(conn, "info", "[실거래] 실거래 비활성화")
+    await engine.stop()
+    return await live_status()
+
+
+@app.post("/api/live/kill")
+async def live_kill():
+    """긴급 정지: 주문 금지를 먼저 기록하고 엔진을 즉시 멈춘다. 새 주문(청산 포함)은 내지 않는다."""
+    with closing(db.connect()) as conn:
+        db.set_setting(conn, live.KILL_KEY, "1")
+        db.set_setting(conn, live.ENABLED_KEY, "0")
+        db.add_log(conn, "warning", "[실거래] 긴급 정지(킬 스위치)")
+    await engine.stop()
+
+    def record_inflight():  # 멈추기 직전 보낸 주문이 있었다면 결과만 기록 (주문 아님)
+        with closing(db.connect()) as conn:
+            live.Trader(conn).reconcile()
+    try:
+        await asyncio.to_thread(record_inflight)
+    except (httpx.HTTPError, RuntimeError) as e:
+        log.warning("긴급 정지 후 주문 결과 확인 실패: %s", e)
+    return await live_status()
+
+
+@app.post("/api/live/kill/release")
+async def live_kill_release(req: Confirm):
+    if req.confirm != "정지 해제":
+        raise HTTPException(400, "확인 문구가 다릅니다: '정지 해제'를 입력하세요")
+    with closing(db.connect()) as conn:
+        db.set_setting(conn, live.KILL_KEY, "0")
+        db.add_log(conn, "warning", "[실거래] 긴급 정지 해제 (실거래는 꺼진 상태, 다시 활성화해야 주문)")
+    return await live_status()
+
+
+@app.put("/api/live/config")
+async def live_config(req: LiveConfigUpdate):
+    if engine.running:
+        raise HTTPException(409, "실거래를 끈 뒤 설정을 바꾸세요")
+    with closing(db.connect()) as conn:
+        cfg = replace(live.load_config(conn), **req.model_dump(exclude_none=True))
+        live.save_config(conn, cfg)
+        db.add_log(conn, "info", f"[실거래] 설정 변경: {asdict(cfg)}")
+    return await live_status()

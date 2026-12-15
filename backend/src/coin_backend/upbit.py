@@ -1,7 +1,11 @@
-"""업비트 REST 클라이언트. 조회 전용 — 주문·출금 API는 의도적으로 구현하지 않는다."""
+"""업비트 REST 클라이언트. 조회 + 주문(생성·주문 테스트·단건 조회)만 — 출금·취소 API는 의도적으로 구현하지 않는다.
 
+주문 함수는 live.py의 안전장치(실거래 활성화·킬 스위치·상한 재확인)를 거쳐서만 부른다."""
+
+import hashlib
 import os
 import uuid
+from urllib.parse import unquote, urlencode
 
 import httpx
 import jwt
@@ -45,10 +49,51 @@ def get_candles(market: str, unit: str = "days", count: int = 30, to: str | None
     return _get(path, params)
 
 
-def get_balances() -> list[dict]:
-    """잔고 조회. .env에 키가 있을 때만 호출 가능."""
+def _auth(params: dict | None = None) -> dict:
+    """JWT 인증 헤더. 파라미터가 있으면 query_hash = SHA512(인코딩하지 않은 key=value&...) (업비트 문서)."""
     if not has_keys():
         raise RuntimeError("UPBIT_ACCESS_KEY / UPBIT_SECRET_KEY 가 설정되지 않았습니다")
     payload = {"access_key": os.environ["UPBIT_ACCESS_KEY"], "nonce": str(uuid.uuid4())}
-    token = jwt.encode(payload, os.environ["UPBIT_SECRET_KEY"], algorithm="HS256")
-    return _get("/accounts", headers={"Authorization": f"Bearer {token}"})
+    if params:
+        query = unquote(urlencode(params, doseq=True))
+        payload |= {"query_hash": hashlib.sha512(query.encode()).hexdigest(), "query_hash_alg": "SHA512"}
+    return {"Authorization": f"Bearer {jwt.encode(payload, os.environ['UPBIT_SECRET_KEY'], algorithm='HS512')}"}
+
+
+def get_balances() -> list[dict]:
+    """잔고 조회. .env에 키가 있을 때만 호출 가능."""
+    return _get("/accounts", headers=_auth())
+
+
+def _post(path: str, body: dict):
+    r = _client.post(path, json=body, headers=_auth(body))
+    r.raise_for_status()
+    return r.json()
+
+
+def test_order(body: dict) -> dict:
+    """주문 형식·주문 가능 여부만 검증 (POST /v1/orders/test). 주문은 생성되지 않는다."""
+    return _post("/orders/test", body)
+
+
+def create_order(body: dict) -> dict:
+    """실주문 (POST /v1/orders). body 값은 문자열: 시장가 매수 {side: bid, ord_type: price, price},
+    시장가 매도 {side: ask, ord_type: market, volume}."""
+    return _post("/orders", body)
+
+
+def get_order(uuid_: str | None = None, identifier: str | None = None) -> dict:
+    """단건 주문 조회 (GET /v1/order). uuid 또는 identifier."""
+    params = {"uuid": uuid_} if uuid_ else {"identifier": identifier}
+    return _get("/order", params, _auth(params))
+
+
+def error_message(e: Exception) -> str:
+    """업비트 오류 응답 {"error": {"name", "message"}}에서 사람이 읽을 메시지."""
+    if isinstance(e, httpx.HTTPStatusError):
+        try:
+            err = e.response.json()["error"]
+            return f"{e.response.status_code} {err.get('name')}: {err.get('message')}"
+        except (ValueError, KeyError, TypeError):
+            return f"HTTP {e.response.status_code}"
+    return str(e) or type(e).__name__

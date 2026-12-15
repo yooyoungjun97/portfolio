@@ -1,0 +1,474 @@
+"""실거래 규칙·안전장치 테스트. 모든 주문은 FakeBroker로 — 업비트에 주문을 보내지 않는다 (conftest가 POST 자체도 막음)."""
+
+import asyncio
+import json
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from coin_backend import db, live, main
+from coin_backend.backtest import Candle
+from coin_backend.engine import Engine
+from coin_backend.upbit import _auth as real_auth  # conftest가 막기 전 원본 (네트워크 안 씀)
+
+FEE = 0.0005
+T0 = datetime(2030, 1, 15, 1, 0, tzinfo=UTC)  # KST 10:00
+BAR = "2030-01-15T00:00:00"
+NEXT_BAR = "2030-01-16T00:00:00"
+
+
+def http_error(status, name="invalid", message="거절"):
+    req = httpx.Request("POST", "https://api.upbit.com/v1/orders")
+    return httpx.HTTPStatusError("x", request=req,
+                                 response=httpx.Response(status, json={"error": {"name": name, "message": message}},
+                                                         request=req))
+
+
+class FakeBroker:
+    """업비트 흉내: 시장가 주문을 현재가에 즉시 체결."""
+
+    def __init__(self, krw=1_000_000.0, btc=0.0, price=100_000_000.0):
+        self.krw, self.btc, self.price = krw, btc, price
+        self.tests, self.orders, self.by_id = [], [], {}
+        self.fail_test = self.fail_order = None
+        self.fill = True  # False면 주문은 생기지만 응답이 끊긴 것처럼 (네트워크 오류)
+
+    def get_balances(self):
+        return [{"currency": "KRW", "balance": str(self.krw), "locked": "0", "avg_buy_price": "0"},
+                {"currency": "BTC", "balance": str(self.btc), "locked": "0", "avg_buy_price": "0"}]
+
+    def test_order(self, body):
+        self.tests.append(body)
+        if self.fail_test:
+            raise self.fail_test
+
+    def create_order(self, body):
+        if self.fail_order:
+            raise self.fail_order
+        self.orders.append(body)
+        if body["side"] == "bid":
+            funds = float(body["price"])
+            assert funds * (1 + FEE) <= self.krw + 1e-6, "잔고 초과 매수"
+            vol = funds / self.price
+            self.krw -= funds * (1 + FEE)
+            self.btc += vol
+        else:
+            vol = float(body["volume"])
+            assert vol <= self.btc + 1e-12, "잔고 초과 매도"
+            funds = vol * self.price
+            self.btc -= vol
+            self.krw += funds * (1 - FEE)
+        order_uuid = f"uuid-{len(self.orders)}"
+        self.by_id[body["identifier"]] = self.by_id[order_uuid] = {
+            "uuid": order_uuid, "side": body["side"], "state": "done" if body["side"] == "ask" else "cancel",
+            "executed_volume": str(vol), "paid_fee": str(funds * FEE),
+            "created_at": T0.isoformat(), "trades": [{"price": str(self.price), "volume": str(vol), "funds": str(funds)}],
+        }
+        if not self.fill:
+            raise httpx.ReadTimeout("응답 없음")
+        return {"uuid": order_uuid}
+
+    def get_order(self, uuid_=None, identifier=None):
+        key = uuid_ or identifier
+        if key not in self.by_id:
+            raise http_error(404, "order_not_found")
+        return self.by_id[key]
+
+
+@pytest.fixture
+def conn():
+    with closing(db.connect(":memory:")) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+        yield c
+
+
+def trader(conn, broker, **cfg):
+    if cfg:
+        live.save_config(conn, live.Config(**cfg))
+    return live.Trader(conn, broker, sleep=lambda s: None)
+
+
+def trades(conn):
+    return conn.execute("SELECT * FROM trades ORDER BY id").fetchall()
+
+
+# ---- 신호 ----
+
+def candles_from(closes):
+    return [Candle(f"d{i:03}", c, c, c, c) for i, c in enumerate(closes)]
+
+
+def test_signal_golden_and_dead_cross():
+    flat = [100.0] * 25
+    up = candles_from(flat[:-1] + [130])  # 마지막 완성 봉에서 5일선이 20일선 위로
+    assert live.signal(up, "now", 1) == (True, False)
+    down = candles_from([100.0] * 20 + [120] * 5 + [10])  # 위에 있던 5일선이 아래로
+    assert live.signal(down, "now", 1) == (False, True)
+    assert live.signal(candles_from(flat), "now", 1) == (False, False)
+    assert live.signal(candles_from(flat[:10]), "now", 1) == (False, False)  # 데이터 부족
+
+
+# ---- 운용 자금 상한 ----
+
+def test_buy_amount_all_mode_uses_999_of_balance():
+    assert live.buy_amount(live.Config(), 1_000_000) == 999_000
+    assert live.buy_amount(live.Config(), 1_234.5) == 1_233
+
+
+def test_buy_amount_fixed_mode_caps():
+    cfg = live.Config(budget_mode="fixed", trade_budget_krw=50_000)
+    assert live.buy_amount(cfg, 10_000_000) == 50_000  # 돈이 더 있어도 상한까지만
+    assert live.buy_amount(cfg, 30_000) == 29_970  # 잔고가 적으면 잔고의 99.9%
+
+
+def test_buy_all_mode_order_body(conn):
+    b = FakeBroker(krw=1_000_000)
+    acts = trader(conn, b).on_tick(b.price, T0, True, False, BAR)
+    assert acts == ["이동평균 상향 돌파 (5일선 > 20일선) — 시장가 매수"]
+    body = b.orders[0]
+    assert {k: body[k] for k in ("market", "side", "ord_type", "price")} == {
+        "market": "KRW-BTC", "side": "bid", "ord_type": "price", "price": "999000"}
+    assert "volume" not in body and body["identifier"].startswith("coinbot-")
+    assert b.tests[0]["price"] == "999000"  # 실주문 전에 주문 테스트
+    t = trades(conn)[0]
+    assert t["side"] == "buy" and t["is_paper"] == 0 and t["reason"].startswith("이동평균 상향 돌파")
+    assert t["quantity"] == pytest.approx(999_000 / b.price) and t["fee"] == pytest.approx(999_000 * FEE)
+    pos = trader(conn, b).position()
+    assert pos["avg_buy_price"] == pytest.approx(b.price)
+
+
+def test_fixed_budget_never_exceeded(conn):
+    b = FakeBroker(krw=5_000_000)
+    trader(conn, b, budget_mode="fixed", trade_budget_krw=50_000).on_tick(b.price, T0, True, False, BAR)
+    assert b.orders[0]["price"] == "50000"
+    assert b.krw == pytest.approx(5_000_000 - 50_000 * (1 + FEE))
+
+
+def test_below_min_order_blocked(conn):
+    b = FakeBroker(krw=4_000)
+    with pytest.raises(live.OrderBlocked, match="최소 주문"):
+        trader(conn, b).on_tick(b.price, T0, True, False, BAR)
+    assert b.orders == [] and b.tests == []
+
+
+# ---- 손절 ----
+
+def test_stop_loss_minus_3_pct_sells_all_at_market(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    t.on_tick(b.price, T0, True, False, BAR)
+    b.price = 97_100_000  # -2.9%: 유지
+    assert t.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR) == []
+    b.price = 97_000_000
+    acts = t.on_tick(b.price, T0 + timedelta(minutes=2), False, False, BAR)
+    assert acts[0].startswith("손절 -3% 도달")
+    sell = b.orders[-1]
+    assert sell["side"] == "ask" and sell["ord_type"] == "market" and "price" not in sell
+    assert float(sell["volume"]) == pytest.approx(999_000 / 100_000_000, abs=1e-8)
+    assert t.position() is None
+    assert trades(conn)[-1]["realized_pnl"] < 0
+
+
+def test_sell_volume_capped_by_real_balance(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    t.on_tick(b.price, T0, True, False, BAR)
+    b.btc /= 2  # 운영자이 절반을 직접 팔았음
+    half = b.btc
+    b.price = 90_000_000
+    t.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR)
+    assert float(b.orders[-1]["volume"]) == pytest.approx(half, abs=1e-8)  # 봇 수량이 아니라 실제 잔고까지만
+
+
+def test_strategy_sell_on_dead_cross(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    t.on_tick(b.price, T0, True, False, BAR)
+    acts = t.on_tick(b.price, T0 + timedelta(days=1), False, True, NEXT_BAR)
+    assert acts == ["이동평균 하향 돌파 (5일선 < 20일선) — 전량 매도"] and t.position() is None
+
+
+# ---- 일일 손실 한도 ----
+
+def test_daily_loss_limit_halts_but_stop_loss_still_works(conn):
+    b = FakeBroker()
+    t = trader(conn, b, stop_loss_pct=10)  # 손절보다 한도가 먼저 닿게
+    t.on_tick(b.price, T0, True, False, BAR)  # 운용 자금 = 1,000,000
+    b.price = 94_900_000  # 미실현 ≈ -51,000 + 수수료 → -5% 넘음
+    acts = t.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR)
+    assert acts[0].startswith("일일 손실 한도 -5% 도달") and t.halted(T0)
+    n = len(b.orders)
+    t.on_tick(b.price, T0 + timedelta(hours=1), False, True, BAR)  # 전략 매도 신호 무시
+    assert len(b.orders) == n and t.position() is not None
+    b.price = 89_000_000  # 손절(-10%)은 그대로 적용
+    assert t.on_tick(b.price, T0 + timedelta(hours=2), False, False, BAR)[0].startswith("손절")
+    assert t.position() is None
+
+
+def test_daily_loss_base_fixed_mode_is_budget(conn):
+    b = FakeBroker(krw=10_000_000)
+    t = trader(conn, b, budget_mode="fixed", trade_budget_krw=50_000)
+    t.on_tick(b.price, T0, True, False, BAR)
+    assert t.day_base(b.price, T0)["capital"] == 50_000
+
+
+# ---- 킬 스위치·활성화 ----
+
+def test_kill_switch_blocks_all_orders(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    t.on_tick(b.price, T0, True, False, BAR)
+    db.set_setting(conn, live.KILL_KEY, "1")
+    b.price = 50_000_000
+    assert t.on_tick(b.price, T0 + timedelta(minutes=1), False, True, BAR) == []  # 손절가 아래여도 주문 없음
+    with pytest.raises(live.OrderBlocked, match="긴급 정지"):
+        t.sell(b.price, T0, "수동")
+    assert len(b.orders) == 1
+
+
+def test_disabled_by_default_sends_nothing():
+    with closing(db.connect(":memory:")) as c:
+        b = FakeBroker()
+        t = live.Trader(c, b)
+        assert not t.enabled()
+        assert t.on_tick(b.price, T0, True, False, BAR) == []
+        with pytest.raises(live.OrderBlocked, match="비활성화"):
+            t.buy(T0, "수동")
+        assert b.orders == [] and b.tests == []
+
+
+# ---- 중복 주문 방지 ----
+
+def test_same_signal_never_buys_twice(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    t.on_tick(b.price, T0, True, False, BAR)
+    b.price = 96_000_000
+    t.on_tick(b.price, T0 + timedelta(minutes=1), True, False, BAR)  # 손절
+    for i in range(3):  # 같은 봉, 같은 매수 신호가 계속 켜져 있어도
+        assert t.on_tick(b.price, T0 + timedelta(minutes=2 + i), True, False, BAR) == []
+    # 재시작해도 (새 Trader) 같은 신호로는 안 산다
+    assert trader(conn, b).on_tick(b.price, T0 + timedelta(hours=1), True, False, BAR) == []
+    assert [o["side"] for o in b.orders] == ["bid", "ask"]
+
+
+def test_rejected_buy_can_retry_but_buys_once(conn):
+    b = FakeBroker()
+    b.fail_order = http_error(400, "insufficient_funds_bid")
+    t = trader(conn, b)
+    with pytest.raises(live.OrderFailed):
+        t.on_tick(b.price, T0, True, False, BAR)
+    assert t.pending() is None and b.orders == []  # 거절 = 주문 없음, 신호 기록도 안 남김
+    b.fail_order = None
+    assert t.on_tick(b.price, T0 + timedelta(minutes=1), True, False, BAR) != []  # 재시도
+    assert t.on_tick(b.price, T0 + timedelta(minutes=2), True, False, BAR) == []
+    assert [o["side"] for o in b.orders] == ["bid"]
+
+
+def test_kill_during_order_test_blocks_order(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    b.test_order = lambda body: db.set_setting(conn, live.KILL_KEY, "1")  # 주문 테스트 응답 기다리는 사이 킬
+    with pytest.raises(live.OrderBlocked, match="긴급 정지"):
+        t.on_tick(b.price, T0, True, False, BAR)
+    assert b.orders == [] and t.pending() is None
+
+
+def test_unknown_order_not_cleared_on_early_404(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    sent = T0.isoformat()
+    db.set_setting(conn, live.PENDING_KEY, json.dumps(
+        {"identifier": "lost", "side": "ask", "reason": "손절", "body": {}, "sent_at": sent, "post": "unknown",
+         "uuid": None}))
+    t.reconcile(T0 + timedelta(seconds=30))
+    assert t.pending() is not None  # 조회 지연일 수 있다 → 새 주문 금지 유지
+    t.reconcile(T0 + timedelta(seconds=live.UNKNOWN_ORDER_GRACE_SEC + 1))
+    assert t.pending() is None
+
+
+def test_concurrent_reconcile_records_once(conn, tmp_path):
+    import threading
+    import time
+    path = tmp_path / "c.db"
+    b = FakeBroker()
+    with closing(db.connect(path)) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+        b.fill = False
+        with pytest.raises(httpx.HTTPError):
+            live.Trader(c, b, sleep=lambda s: None).buy(T0, "매수")
+    slow = b.get_order
+
+    def get_order(**kw):
+        time.sleep(0.05)  # 두 스레드가 같은 미확인 주문을 동시에 조회하도록
+        return slow(**kw)
+    b.get_order = get_order
+
+    def worker():
+        with closing(db.connect(path)) as c:
+            live.Trader(c, b).reconcile(T0)
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    with closing(db.connect(path)) as c:
+        assert c.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 1
+        assert c.execute("SELECT quantity FROM positions").fetchone()[0] == pytest.approx(999_000 / b.price)
+
+
+def test_phantom_position_cleared_and_tick_continues(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    t.on_tick(b.price, T0, True, False, BAR)
+    b.btc = 0  # 엔진 실행 중 직접 전량 매도
+    b.price = 90_000_000
+    acts = t.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR)
+    assert acts[0].startswith("손절 보류") and t.position() is None
+    assert [o["side"] for o in b.orders] == ["bid"]
+
+
+def test_failed_order_test_sends_no_order(conn):
+    b = FakeBroker()
+    b.fail_test = http_error(400, "under_min_total_bid")
+    with pytest.raises(live.OrderFailed):
+        trader(conn, b).on_tick(b.price, T0, True, False, BAR)
+    assert b.orders == []
+
+
+def test_lost_response_is_reconciled_once_after_restart(conn):
+    b = FakeBroker()
+    b.fill = False  # 주문은 들어갔는데 응답이 끊김
+    with pytest.raises(httpx.HTTPError):
+        trader(conn, b).on_tick(b.price, T0, True, False, BAR)
+    t = trader(conn, b)
+    assert t.pending() is not None and t.position() is None
+    # 재시작 후 틱: 새 주문 대신 identifier로 결과를 찾아 기록
+    acts = t.on_tick(b.price, T0 + timedelta(minutes=1), True, False, BAR)
+    assert acts == []  # 매수는 이미 됨 → 추가 매수 없음
+    assert len(b.orders) == 1 and len(trades(conn)) == 1 and t.position() is not None
+    assert t.pending() is None
+
+
+def test_pending_unknown_order_blocks_new_orders(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    db.set_setting(conn, live.PENDING_KEY, '{"identifier": "x", "side": "bid", "reason": "r", "body": {}}')
+    b.by_id["x"] = {"side": "bid", "state": "wait"}
+    assert t.on_tick(b.price, T0, True, False, BAR) == ["이전 주문 결과 확인 대기"]
+    with pytest.raises(live.OrderBlocked, match="이전 주문"):
+        t.buy(T0, "수동")
+    assert b.orders == []
+
+
+def test_sync_position_with_real_balance(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    t.on_tick(b.price, T0, True, False, BAR)
+    b.btc = 0  # 직접 전량 매도
+    t.sync_position()
+    assert t.position() is None
+
+
+# ---- 엔진·API ----
+
+@pytest.fixture
+def tmp_db(monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
+    monkeypatch.setattr("coin_backend.engine.TICK_INTERVAL", 0)
+    monkeypatch.setattr(live, "ORDER_WAIT", (0,))
+    monkeypatch.setenv("UPBIT_ACCESS_KEY", "a")
+    monkeypatch.setenv("UPBIT_SECRET_KEY", "s")
+
+
+def fake_feed(prices, hold=False):
+    async def feed(market, status):
+        status["connected"] = True
+        for p in prices:
+            yield p
+            await asyncio.sleep(0)
+        if hold:
+            await asyncio.Event().wait()
+    return feed
+
+
+def golden_cross_candles(bar):
+    return candles_from([100.0] * 24 + [130])
+
+
+def test_engine_buys_on_signal_once(tmp_db):
+    b = FakeBroker()
+    with closing(db.connect()) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+
+    async def go():
+        e = Engine(feed=fake_feed([b.price] * 5), candle_loader=golden_cross_candles, broker=b)
+        await e.start()
+        await e.task
+        return e
+
+    e = asyncio.run(go())
+    assert [o["side"] for o in b.orders] == ["bid"]  # 틱 5번, 매수 1번
+    assert e.signal["entry"] is True
+
+
+def test_engine_refuses_start_when_disabled_or_killed(tmp_db):
+    from coin_backend.engine import EngineError
+    with pytest.raises(EngineError, match="활성화"):
+        asyncio.run(Engine(broker=FakeBroker()).start())
+    with closing(db.connect()) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+        db.set_setting(c, live.KILL_KEY, "1")
+    with pytest.raises(EngineError, match="긴급 정지"):
+        asyncio.run(Engine(broker=FakeBroker()).start())
+
+
+@pytest.fixture
+def api(tmp_db, monkeypatch):
+    b = FakeBroker()
+    monkeypatch.setattr(main.upbit, "get_balances", b.get_balances)  # 자정 스냅샷 루프용
+    monkeypatch.setattr(main.upbit, "get_prices", lambda ms: {"KRW-BTC": b.price})
+    monkeypatch.setattr(main, "engine", Engine(feed=fake_feed([b.price], hold=True),
+                                               candle_loader=lambda bar: candles_from([100.0] * 25), broker=b))
+    with TestClient(main.app, base_url="http://localhost") as c:
+        yield c
+
+
+def test_api_enable_requires_confirm_and_kill_stops(api):
+    s = api.get("/api/live/status").json()
+    assert not s["enabled"] and not s["running"] and s["config"]["budget_mode"] == "all"
+    assert api.get("/api/health").json()["order_enabled"] is False
+    assert api.post("/api/live/enable", json={"confirm": "네"}).status_code == 400
+    assert api.post("/api/live/enable", json={"confirm": "실거래 시작"}).json()["running"]
+    assert api.get("/api/health").json()["order_enabled"] is True
+    assert api.put("/api/live/config", json={"budget_mode": "fixed"}).status_code == 409  # 실행 중 변경 불가
+    k = api.post("/api/live/kill").json()
+    assert k["killed"] and not k["enabled"] and not k["running"]
+    assert api.post("/api/live/enable", json={"confirm": "실거래 시작"}).status_code == 409
+    assert api.post("/api/live/kill/release", json={"confirm": "정지 해제"}).json()["enabled"] is False
+
+
+def test_api_config_and_csrf(api):
+    r = api.put("/api/live/config", json={"budget_mode": "fixed", "trade_budget_krw": 70_000}).json()
+    assert r["config"]["budget_mode"] == "fixed" and r["config"]["trade_budget_krw"] == 70_000
+    assert api.put("/api/live/config", json={"stop_loss_pct": 0}).status_code == 422  # 손절은 끌 수 없음
+    evil = {"origin": "https://evil.example"}
+    assert api.post("/api/live/enable", json={"confirm": "실거래 시작"}, headers=evil).status_code == 403
+
+
+def test_jwt_query_hash_matches_upbit_spec(monkeypatch):
+    import hashlib
+
+    import jwt
+    monkeypatch.setenv("UPBIT_ACCESS_KEY", "access")
+    monkeypatch.setenv("UPBIT_SECRET_KEY", "x" * 64)
+    body = {"market": "KRW-BTC", "side": "bid", "ord_type": "price", "price": "50000", "identifier": "coinbot-1"}
+    token = real_auth(body)["Authorization"].removeprefix("Bearer ")
+    claims = jwt.decode(token, "x" * 64, algorithms=["HS512"])
+    query = "market=KRW-BTC&side=bid&ord_type=price&price=50000&identifier=coinbot-1"
+    assert claims["access_key"] == "access" and claims["query_hash_alg"] == "SHA512"
+    assert claims["query_hash"] == hashlib.sha512(query.encode()).hexdigest()
+    assert "query_hash" not in jwt.decode(real_auth()["Authorization"][7:], "x" * 64, algorithms=["HS512"])

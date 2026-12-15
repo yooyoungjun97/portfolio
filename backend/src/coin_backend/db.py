@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 DB_PATH = Path(os.getenv("DB_PATH", Path(__file__).resolve().parents[2] / "data" / "coin.db"))
@@ -90,3 +91,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
 def get_setting(conn: sqlite3.Connection, key: str) -> str | None:
     row = conn.execute("SELECT value FROM settings WHERE key=? ORDER BY id DESC LIMIT 1", (key,)).fetchone()
     return row["value"] if row else None
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute("INSERT INTO settings(key, value, changed_at) VALUES (?,?,?)",
+                 (key, value, datetime.now(UTC).isoformat()))
+    conn.commit()
+
+
+def add_log(conn: sqlite3.Connection, level: str, message: str) -> None:
+    conn.execute("INSERT INTO logs(created_at, level, message) VALUES (?,?,?)",
+                 (datetime.now(UTC).isoformat(), level, message))
+    conn.commit()
