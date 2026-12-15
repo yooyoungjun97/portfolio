@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 load_dotenv()  # backend/.env
 
@@ -315,6 +315,18 @@ class LiveConfigUpdate(BaseModel):
     trade_budget_krw: float | None = Field(None, ge=backtest.MIN_ORDER_KRW, le=1e10)
     stop_loss_pct: float | None = Field(None, gt=0, le=20)  # 손절은 끌 수 없다
     daily_loss_limit_pct: float | None = Field(None, gt=0, le=50)
+    allocation: dict[str, float] | None = None  # 종목별 운용 자금 배분 % (예: {"KRW-BTC": 50, "KRW-ETH": 50})
+
+    @field_validator("allocation")
+    @classmethod
+    def check_allocation(cls, v):
+        if v is None:
+            return v
+        if set(v) != set(live.MARKETS):
+            raise ValueError(f"배분은 {', '.join(live.MARKETS)} 모두 지정해야 합니다")
+        if any(x < 0 for x in v.values()) or not 0 < sum(v.values()) <= 100:
+            raise ValueError("배분은 0 이상, 합계는 0 초과 100 이하여야 합니다")
+        return v
 
 
 @app.get("/api/live/status")
@@ -323,8 +335,25 @@ async def live_status():
         with closing(db.connect()) as conn:
             t = live.Trader(conn)
             now = datetime.now(UTC)
-            pos = t.position()
-            price = engine.last_price
+            markets = []
+            for m in live.MARKETS:
+                tm, view = live.Trader(conn, market=m), engine.markets[m]
+                pos, price = tm.position(), view["last_price"]
+                markets.append({
+                    "market": m,
+                    "allocation_pct": live.share(t.cfg, m) * 100,
+                    "last_price": price,
+                    "last_tick_at": view["last_tick_at"],
+                    "signal": view["signal"],
+                    "note": view["note"],
+                    "error": view["error"],
+                    "pending_order": tm.pending(),
+                    "position": dict(pos) | {
+                        "current_price": price,
+                        "stop_price": pos["avg_buy_price"] * (1 - t.cfg.stop_loss_pct / 100),
+                        "unrealized_pnl": tm.unrealized(price) if price else None,
+                    } if pos else None,
+                })
             orders = conn.execute("SELECT * FROM trades WHERE is_paper=0 ORDER BY executed_at DESC, id DESC LIMIT 20")
             logs = conn.execute("SELECT created_at, level, message FROM logs WHERE message LIKE '[실거래]%' "
                                 "ORDER BY id DESC LIMIT 15")
@@ -337,18 +366,9 @@ async def live_status():
                 "connected": engine.status["connected"],
                 "reconnects": engine.status["reconnects"],
                 "error": engine.status["error"] or engine.status["ws_error"],
-                "note": engine.status["note"],
-                "last_price": price,
-                "last_tick_at": engine.last_tick_at,
-                "signal": engine.signal,
-                "pending_order": t.pending(),
-                "rules": {"market": live.MARKET, "unit": live.UNIT, "ma": live.MA_PARAMS},
+                "markets": markets,
+                "rules": {"markets": list(live.MARKETS), "unit": live.UNIT, "ma": live.MA_PARAMS},
                 "config": asdict(t.cfg),
-                "position": dict(pos) | {
-                    "current_price": price,
-                    "stop_price": pos["avg_buy_price"] * (1 - t.cfg.stop_loss_pct / 100),
-                    "unrealized_pnl": t.unrealized(price) if price else None,
-                } if pos else None,
                 "orders": [dict(r) for r in orders],
                 "logs": [dict(r) for r in logs],
                 "confirm_phrase": live.CONFIRM_PHRASE,
@@ -398,11 +418,12 @@ async def live_kill():
 
     def record_inflight():  # 멈추기 직전 보낸 주문이 있었다면 결과만 기록 (주문 아님)
         with closing(db.connect()) as conn:
-            live.Trader(conn).reconcile()
-    try:
-        await asyncio.to_thread(record_inflight)
-    except (httpx.HTTPError, RuntimeError) as e:
-        log.warning("긴급 정지 후 주문 결과 확인 실패: %s", e)
+            for m in live.MARKETS:  # 한 종목 조회 실패가 다른 종목 기록을 막지 않게
+                try:
+                    live.Trader(conn, market=m).reconcile()
+                except (httpx.HTTPError, RuntimeError) as e:
+                    log.warning("긴급 정지 후 %s 주문 결과 확인 실패: %s", m, e)
+    await asyncio.to_thread(record_inflight)
     return await live_status()
 
 
