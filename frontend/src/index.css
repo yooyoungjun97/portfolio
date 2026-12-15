@@ -1,0 +1,35 @@
+:root {
+  font-family: system-ui, -apple-system, 'Apple SD Gothic Neo', sans-serif;
+  color: #1a1d24;
+  background: #f4f5f7;
+  --up: #d1252f;
+  --down: #1f5fd1;
+}
+
+body { margin: 0; }
+main { max-width: 1080px; margin: 0 auto; padding: 24px 16px; }
+header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+h1 { font-size: 1.4rem; margin: 0; }
+h2 { font-size: 1.1rem; margin: 32px 0 12px; }
+
+.badge { padding: 4px 10px; border-radius: 999px; font-size: 0.85rem; font-weight: 600; }
+.badge.demo { background: #fff3cd; color: #7a5500; border: 1px solid #e6c65c; }
+.badge.live { background: #e3f4e8; color: #1d6b35; border: 1px solid #8fcca1; }
+.note { color: #5b6270; font-size: 0.85rem; }
+.error { color: var(--up); font-weight: 600; }
+
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-top: 20px; }
+.stat { background: #fff; border-radius: 12px; padding: 20px 24px; box-shadow: 0 1px 3px rgb(0 0 0 / 0.08); }
+.stat .label { color: #5b6270; font-size: 0.95rem; }
+.stat .value { font-size: 2rem; font-weight: 700; margin-top: 6px; font-variant-numeric: tabular-nums; }
+.stat .sub { color: #5b6270; margin-top: 4px; font-variant-numeric: tabular-nums; }
+
+.up { color: var(--up) !important; }
+.down { color: var(--down) !important; }
+
+table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 3px rgb(0 0 0 / 0.08); }
+th, td { padding: 12px 16px; text-align: right; border-bottom: 1px solid #eceef1; font-variant-numeric: tabular-nums; }
+th:first-child { text-align: left; }
+thead th { background: #fafbfc; color: #5b6270; font-weight: 600; font-size: 0.9rem; }
+tbody tr:last-child > * { border-bottom: none; }
+.updated { color: #8a909c; font-size: 0.85rem; }

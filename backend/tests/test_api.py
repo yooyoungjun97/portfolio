@@ -1,0 +1,54 @@
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from coin_backend import db, main, upbit
+
+
+@pytest.fixture
+def client(monkeypatch, tmp_path):
+    monkeypatch.delenv("UPBIT_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("UPBIT_SECRET_KEY", raising=False)
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
+    return TestClient(main.app)
+
+
+def test_health_demo(client):
+    assert client.get("/api/health").json() == {"status": "ok", "mode": "demo", "order_enabled": False}
+
+
+def test_dashboard_demo_offline_uses_sample_prices(client, monkeypatch):
+    def offline(_):
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(upbit, "get_prices", offline)
+    d = client.get("/api/dashboard").json()
+    assert d["mode"] == "demo" and d["price_source"] == "sample"
+    assert [h["currency"] for h in d["holdings"]] == ["BTC", "ETH", "XRP"]
+    assert d["total_asset"] == pytest.approx(d["krw"] + sum(h["eval_amount"] for h in d["holdings"]))
+    assert d["total_pnl"] == pytest.approx(d["realized_pnl"] + d["unrealized_pnl"])
+    # 데모: 오늘 실현 15,200 + 미실현 변화 −23,800
+    assert d["today_pnl"] == pytest.approx(-8_600)
+
+
+def test_dashboard_live_uses_balances_and_snapshot(client, monkeypatch):
+    monkeypatch.setenv("UPBIT_ACCESS_KEY", "a")
+    monkeypatch.setenv("UPBIT_SECRET_KEY", "s")
+    monkeypatch.setattr(upbit, "get_balances", lambda: [
+        {"currency": "KRW", "balance": "100000", "locked": "50000", "avg_buy_price": "0"},
+        {"currency": "BTC", "balance": "0.01", "locked": "0", "avg_buy_price": "100000000"},
+        {"currency": "DUST", "balance": "5", "locked": "0", "avg_buy_price": "0"},  # 원화 마켓 없음
+    ])
+    monkeypatch.setattr(upbit, "get_prices", lambda ms: {"KRW-BTC": 110_000_000})
+    d = client.get("/api/dashboard").json()
+    assert d["mode"] == "live"
+    assert d["krw"] == 150_000  # locked 포함
+    assert d["total_asset"] == pytest.approx(150_000 + 1_100_000)
+    assert [h["currency"] for h in d["holdings"]] == ["BTC"]
+    assert d["today_pnl"] == pytest.approx(0)  # 오늘 첫 조회가 기준 스냅샷
+    assert d["total_pnl_rate"] is None  # 원금 미설정
+
+    # 가격이 오르면 오늘 손익 = 미실현 변화분
+    monkeypatch.setattr(upbit, "get_prices", lambda ms: {"KRW-BTC": 120_000_000})
+    d2 = client.get("/api/dashboard").json()
+    assert d2["today_pnl"] == pytest.approx(d2["unrealized_pnl"] - d["unrealized_pnl"])

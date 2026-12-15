@@ -1,0 +1,64 @@
+"""SQLite 스키마 (제안서 7장). candles 테이블은 3단계(백테스트)에서 추가한다."""
+
+import os
+import sqlite3
+from pathlib import Path
+
+DB_PATH = Path(os.getenv("DB_PATH", Path(__file__).resolve().parents[2] / "data" / "coin.db"))
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS trades (
+    id            INTEGER PRIMARY KEY,
+    executed_at   TEXT NOT NULL,              -- ISO8601 (UTC)
+    market        TEXT NOT NULL,              -- 예: KRW-BTC
+    side          TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+    price         REAL NOT NULL,
+    quantity      REAL NOT NULL,
+    fee           REAL NOT NULL DEFAULT 0,
+    realized_pnl  REAL,                       -- 매도일 때만
+    reason        TEXT,                       -- 매매 이유
+    is_paper      INTEGER NOT NULL DEFAULT 1  -- 1=페이퍼, 0=실거래
+);
+CREATE TABLE IF NOT EXISTS positions (
+    market        TEXT PRIMARY KEY,
+    quantity      REAL NOT NULL,
+    avg_buy_price REAL NOT NULL,
+    entered_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS daily_snapshots (
+    date             TEXT PRIMARY KEY,        -- KST 날짜 YYYY-MM-DD
+    total_asset      REAL NOT NULL,
+    krw              REAL NOT NULL,
+    unrealized_pnl   REAL NOT NULL,
+    created_at       TEXT NOT NULL
+);
+-- 설정과 변경 이력을 한 테이블에: 키별 최신 행이 현재 값
+CREATE TABLE IF NOT EXISTS settings (
+    id         INTEGER PRIMARY KEY,
+    key        TEXT NOT NULL,
+    value      TEXT NOT NULL,
+    changed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_settings_key ON settings(key, id);
+CREATE TABLE IF NOT EXISTS logs (
+    id         INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    level      TEXT NOT NULL,
+    message    TEXT NOT NULL
+);
+"""
+
+
+def connect(path: Path | str | None = None) -> sqlite3.Connection:
+    path = path or DB_PATH
+    if str(path) != ":memory:":
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def get_setting(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM settings WHERE key=? ORDER BY id DESC LIMIT 1", (key,)).fetchone()
+    return row["value"] if row else None

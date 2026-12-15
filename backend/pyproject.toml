@@ -1,0 +1,21 @@
+[project]
+name = "coin-backend"
+version = "0.1.0"
+description = "코인자동매매 백엔드 (FastAPI)"
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.168.1",
+    "httpx>=0.29.0",
+    "pyjwt>=2.15.1",
+    "python-dotenv>=1.2.4",
+    "uvicorn[standard]>=0.57.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
