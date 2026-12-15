@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react'
 import Backtest from './Backtest'
-import { EnginePanel, Stat, Trades } from './Paper'
 import { pct, price, qty, signedWon, tone, won } from './format'
 
 type Holding = {
@@ -30,25 +29,17 @@ type Dashboard = {
 const REFRESH_MS = 10_000
 
 export default function App() {
-  const [tab, setTab] = useState<'dashboard' | 'trades' | 'backtest'>('dashboard')
+  const [tab, setTab] = useState<'dashboard' | 'backtest'>('dashboard')
   return (
     <main>
       <header>
         <h1>코인자동매매</h1>
         <nav className="tabs" aria-label="화면">
           <button aria-current={tab === 'dashboard' ? 'page' : undefined} onClick={() => setTab('dashboard')}>대시보드</button>
-          <button aria-current={tab === 'trades' ? 'page' : undefined} onClick={() => setTab('trades')}>거래 내역</button>
           <button aria-current={tab === 'backtest' ? 'page' : undefined} onClick={() => setTab('backtest')}>백테스트</button>
         </nav>
       </header>
-      {tab === 'dashboard' && (
-        <>
-          <EnginePanel />
-          <Dashboard />
-        </>
-      )}
-      {tab === 'trades' && <Trades />}
-      {tab === 'backtest' && <Backtest />}
+      {tab === 'dashboard' ? <Dashboard /> : <Backtest />}
     </main>
   )
 }
@@ -76,7 +67,6 @@ function Dashboard() {
 
   return (
     <>
-      <h2>업비트 계좌 (조회 전용)</h2>
       <div className="modebar">
         {data?.mode === 'demo' && (
           <span className="badge demo" role="status">
@@ -140,5 +130,16 @@ function Dashboard() {
         </>
       )}
     </>
+  )
+}
+
+function Stat({ label, value, sub, toneOf }: { label: string; value: string; sub: string; toneOf?: number }) {
+  const cls = toneOf === undefined ? '' : tone(toneOf)
+  return (
+    <div className="stat">
+      <div className="label">{label}</div>
+      <div className={`value ${cls}`}>{value}</div>
+      <div className={`sub ${cls}`}>{sub}</div>
+    </div>
   )
 }

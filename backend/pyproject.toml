@@ -9,7 +9,6 @@ dependencies = [
     "pyjwt>=2.15.1",
     "python-dotenv>=1.2.4",
     "uvicorn[standard]>=0.57.0",
-    "websockets>=17.4",
 ]
 
 [build-system]

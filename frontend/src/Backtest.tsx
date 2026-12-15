@@ -3,7 +3,7 @@ import { pct, price, signedWon, tone, won } from './format'
 
 type Param = { key: string; label: string; default: number; min: number; max: number; step: number }
 type Strategy = { id: string; name: string; description: string; params: Param[] }
-export type Point = { t: string; equity: number; hold?: number }
+type Point = { t: string; equity: number; hold: number }
 type Trade = {
   entry_ts: string
   exit_ts: string
@@ -254,19 +254,17 @@ export default function Backtest() {
 
 const W = 800
 const H = 280
-const PAD = { l: 90, r: 16, t: 16, b: 28 }
+const PAD = { l: 70, r: 16, t: 16, b: 28 }
 
-// hold가 없는 곡선(페이퍼 계좌 자산 추이)도 그린다
-export function EquityChart({ curve, initial, split, label = '전략 자산' }: { curve: Point[]; initial: number; split?: string; label?: string }) {
+function EquityChart({ curve, initial, split }: { curve: Point[]; initial: number; split?: string }) {
   const [hover, setHover] = useState<number | null>(null)
   if (curve.length < 2) return <p>표시할 데이터가 부족합니다.</p>
-  const hasHold = curve[0].hold !== undefined
-  const values = curve.flatMap((p) => (hasHold ? [p.equity, p.hold ?? p.equity] : [p.equity])).concat(initial)
+  const values = curve.flatMap((p) => [p.equity, p.hold]).concat(initial)
   const lo = Math.min(...values)
   const hi = Math.max(...values)
   const x = (i: number) => PAD.l + (i / (curve.length - 1)) * (W - PAD.l - PAD.r)
   const y = (v: number) => PAD.t + (1 - (v - lo) / (hi - lo || 1)) * (H - PAD.t - PAD.b)
-  const line = (key: 'equity' | 'hold') => curve.map((p, i) => `${x(i).toFixed(1)},${y(p[key] ?? p.equity).toFixed(1)}`).join(' ')
+  const line = (key: 'equity' | 'hold') => curve.map((p, i) => `${x(i).toFixed(1)},${y(p[key]).toFixed(1)}`).join(' ')
   const splitIdx = split ? curve.findIndex((p) => p.t >= split) : -1
   const last = curve[curve.length - 1]
   const h = hover === null ? null : curve[hover]
@@ -274,13 +272,13 @@ export function EquityChart({ curve, initial, split, label = '전략 자산' }: 
   return (
     <figure className="chart">
       <div className="legend" aria-hidden="true">
-        <span><i className="swatch strategy" />{label}</span>
-        {hasHold && <span><i className="swatch hold" />단순 보유</span>}
+        <span><i className="swatch strategy" />전략 자산</span>
+        <span><i className="swatch hold" />단순 보유</span>
       </div>
       <svg
         viewBox={`0 0 ${W} ${H}`}
         role="img"
-        aria-label={`자산 곡선: ${won(initial)}에서 ${won(last.equity)}로${hasHold ? ` (단순 보유 ${won(last.hold ?? 0)})` : ''}`}
+        aria-label={`자산 곡선: ${won(initial)}에서 ${won(last.equity)}로 (단순 보유 ${won(last.hold)})`}
         onPointerMove={(e) => {
           const box = e.currentTarget.getBoundingClientRect()
           const px = ((e.clientX - box.left) / box.width) * W
@@ -291,7 +289,7 @@ export function EquityChart({ curve, initial, split, label = '전략 자산' }: 
         {[hi, (hi + lo) / 2, lo].map((v) => (
           <g key={v} className="axis">
             <line x1={PAD.l} x2={W - PAD.r} y1={y(v)} y2={y(v)} />
-            <text x={PAD.l - 8} y={y(v) + 4} textAnchor="end">{hi - lo < 300_000 ? won(v) : `${Math.round(v / 10_000).toLocaleString('ko-KR')}만`}</text>
+            <text x={PAD.l - 8} y={y(v) + 4} textAnchor="end">{Math.round(v / 10_000).toLocaleString('ko-KR')}만</text>
           </g>
         ))}
         <line className="baseline" x1={PAD.l} x2={W - PAD.r} y1={y(initial)} y2={y(initial)} />
@@ -303,7 +301,7 @@ export function EquityChart({ curve, initial, split, label = '전략 자산' }: 
             <text x={x(splitIdx) + 4} y={PAD.t + 10}>검증 시작</text>
           </g>
         )}
-        {hasHold && <polyline className="hold" points={line('hold')} />}
+        <polyline className="hold" points={line('hold')} />
         <polyline className="strategy" points={line('equity')} />
         {h && hover !== null && (
           <g className="crosshair">
@@ -314,7 +312,7 @@ export function EquityChart({ curve, initial, split, label = '전략 자산' }: 
       </svg>
       <figcaption className="tooltip" aria-live="polite">
         {h
-          ? `${h.t.replace('T', ' ').slice(0, 16)} · ${label} ${won(h.equity)}${hasHold ? ` · 단순 보유 ${won(h.hold ?? 0)}` : ''}`
+          ? `${h.t.replace('T', ' ').slice(0, 16)} · 전략 ${won(h.equity)} · 단순 보유 ${won(h.hold)}`
           : '그래프에 마우스를 올리면 시점별 자산이 보입니다. 점선 = 초기 자금'}
       </figcaption>
     </figure>

@@ -66,12 +66,3 @@ summary { cursor: pointer; font-weight: 600; margin-bottom: 12px; }
 .chart .crosshair line { stroke: #5b6270; }
 .chart .crosshair circle { fill: #1a1d24; stroke: #fff; stroke-width: 2; }
 .tooltip { margin-top: 8px; font-size: 0.85rem; color: #5b6270; font-variant-numeric: tabular-nums; min-height: 1.2em; }
-
-.engine h3 { font-size: 1rem; margin: 24px 0 10px; color: #5b6270; }
-.badge.stop { background: #fde2e3; color: #a3151e; border: 1px solid #ec9aa0; }
-.badge.idle { background: #eceef1; color: #3c4250; border: 1px solid #c9ced6; }
-.controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 16px; }
-.controls button { font: inherit; font-weight: 600; padding: 8px 20px; border-radius: 8px; border: 1px solid #1a1d24; background: #1a1d24; color: #fff; cursor: pointer; }
-.controls button:disabled { opacity: 0.4; cursor: not-allowed; }
-.controls button.danger { background: var(--up); border-color: var(--up); }
-td.reason { text-align: left; }

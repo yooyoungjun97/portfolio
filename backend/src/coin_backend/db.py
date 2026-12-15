@@ -2,7 +2,6 @@
 
 import os
 import sqlite3
-from datetime import UTC, datetime
 from pathlib import Path
 
 DB_PATH = Path(os.getenv("DB_PATH", Path(__file__).resolve().parents[2] / "data" / "coin.db"))
@@ -28,7 +27,7 @@ CREATE TABLE IF NOT EXISTS positions (
 );
 CREATE TABLE IF NOT EXISTS daily_snapshots (
     date             TEXT NOT NULL,           -- KST 날짜 YYYY-MM-DD
-    is_paper         INTEGER NOT NULL,        -- 1=페이퍼 가상 계좌, 0=실계좌
+    is_paper         INTEGER NOT NULL,        -- 0=실계좌 (1=페이퍼는 현재 미사용)
     total_asset      REAL NOT NULL,
     krw              REAL NOT NULL,
     unrealized_pnl   REAL NOT NULL,
@@ -86,18 +85,6 @@ def _migrate(conn: sqlite3.Connection) -> None:
         + "INSERT INTO daily_snapshots SELECT date, 0, total_asset, krw, unrealized_pnl, created_at FROM daily_snapshots_v1;"
         "DROP TABLE daily_snapshots_v1; COMMIT;"  # 중간에 죽어도 반쯤 옮겨진 상태로 남지 않게
     )
-
-
-def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
-    conn.execute("INSERT INTO settings(key, value, changed_at) VALUES (?,?,?)",
-                 (key, value, datetime.now(UTC).isoformat()))
-    conn.commit()
-
-
-def add_log(conn: sqlite3.Connection, level: str, message: str) -> None:
-    conn.execute("INSERT INTO logs(created_at, level, message) VALUES (?,?,?)",
-                 (datetime.now(UTC).isoformat(), level, message))
-    conn.commit()
 
 
 def get_setting(conn: sqlite3.Connection, key: str) -> str | None:

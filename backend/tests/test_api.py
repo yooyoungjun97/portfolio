@@ -1,3 +1,6 @@
+import sqlite3
+from contextlib import closing
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -14,8 +17,7 @@ def client(monkeypatch, tmp_path):
 
 
 def test_health_demo(client):
-    assert client.get("/api/health").json() == {"status": "ok", "mode": "demo", "order_enabled": False,
-                                                 "engine": "paper"}
+    assert client.get("/api/health").json() == {"status": "ok", "mode": "demo", "order_enabled": False}
 
 
 def test_dashboard_demo_offline_uses_sample_prices(client, monkeypatch):
@@ -57,3 +59,17 @@ def test_dashboard_live_uses_balances_and_snapshot(client, monkeypatch):
 
 def test_foreign_host_rejected(client):
     assert client.get("/api/health", headers={"host": "evil.example"}).status_code == 400
+
+
+def test_migrates_old_snapshot_table(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE daily_snapshots (date TEXT PRIMARY KEY, total_asset REAL NOT NULL, krw REAL NOT NULL,"
+                " unrealized_pnl REAL NOT NULL, created_at TEXT NOT NULL)")
+    old.execute("INSERT INTO daily_snapshots VALUES ('2026-12-01', 10, 5, 1, 'x')")
+    old.commit()
+    old.close()
+    with closing(db.connect(path)) as c:
+        rows = [dict(r) for r in c.execute("SELECT * FROM daily_snapshots")]
+    assert rows == [{"date": "2026-12-01", "is_paper": 0, "total_asset": 10, "krw": 5, "unrealized_pnl": 1,
+                     "created_at": "x"}]
