@@ -14,7 +14,8 @@ def client(monkeypatch, tmp_path):
 
 
 def test_health_demo(client):
-    assert client.get("/api/health").json() == {"status": "ok", "mode": "demo", "order_enabled": False}
+    assert client.get("/api/health").json() == {"status": "ok", "mode": "demo", "order_enabled": False,
+                                                 "engine": "paper"}
 
 
 def test_dashboard_demo_offline_uses_sample_prices(client, monkeypatch):
