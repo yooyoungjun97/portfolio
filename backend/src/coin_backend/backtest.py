@@ -12,10 +12,16 @@
 """
 
 from dataclasses import asdict, dataclass
+from math import sqrt
+from statistics import pstdev
 
 from coin_backend.pnl import FEE_RATE
 
 MIN_ORDER_KRW = 5_000  # 업비트 원화 마켓 최소 주문 금액
+TREND_MA = 200  # 장기 추세 필터 이동평균 기간
+VOL_DAYS = 20  # 변동성 비중 조절: 최근 20개 일간 수익률
+ATR_DAYS = 14
+MAX_STOP_PCT = 20  # ATR 손절가는 진입가 대비 최대 -20% (실거래 고정 손절 상한과 같음)
 
 
 @dataclass
@@ -124,6 +130,57 @@ def rsi(closes: list[float], period: int) -> list[float | None]:
     return out
 
 
+def daily_vol(closes: list[float], n: int = VOL_DAYS) -> list[float | None]:
+    """봉 i까지 최근 n개 일간 수익률의 표준편차, 연율화(×√365) %. 코인은 365일 거래."""
+    out: list[float | None] = [None] * len(closes)
+    for i in range(n, len(closes)):
+        out[i] = pstdev(closes[j] / closes[j - 1] - 1 for j in range(i - n + 1, i + 1)) * sqrt(365) * 100
+    return out
+
+
+def atr(c: list[Candle], n: int = ATR_DAYS) -> list[float | None]:
+    """와일더 ATR. 봉 i 값은 봉 i까지의 진폭(True Range)으로 계산."""
+    out: list[float | None] = [None] * len(c)
+    if len(c) <= n:
+        return out
+    tr = [0.0] + [max(x.high - x.low, abs(x.high - p.close), abs(x.low - p.close)) for p, x in zip(c, c[1:])]
+    a = sum(tr[1:n + 1]) / n
+    out[n] = a
+    for i in range(n + 1, len(c)):
+        a = (a * (n - 1) + tr[i]) / n
+        out[i] = a
+    return out
+
+
+def vol_weight(vol_pct: float | None, target_pct: float, min_pct: float) -> float:
+    """투입 비중 = 목표 변동성 / 실현 변동성, [하한, 1]로 자른다. 변동성을 모르면 하한 (보수적으로)."""
+    if not vol_pct:
+        return min_pct / 100
+    return max(min_pct / 100, min(1.0, target_pct / vol_pct))
+
+
+def enhance(c: list[Candle], entry, *, trend_filter: bool = False, vol_target_pct: float | None = None,
+            min_weight_pct: float = 25, atr_mult: float | None = None):
+    """개선 옵션을 신호에 입힌다. 봉 i 매수 판단에는 봉 i-1까지만 쓴다 (실거래의 '완성된 봉'과 같음).
+    (entry, size, stop_dist): size[i] = 투입 비중(0~1), stop_dist[i] = 진입가에서 손절가까지 거리 (None=고정 %)."""
+    n, closes = len(c), [x.close for x in c]
+    ma = sma(closes, TREND_MA) if trend_filter else None
+    vol = daily_vol(closes) if vol_target_pct else None
+    a = atr(c) if atr_mult else None
+    entry, size, dist = list(entry), [1.0] * n, [None] * n
+    for i in range(1, n):
+        if entry[i] is None:
+            continue
+        if ma and (ma[i - 1] is None or closes[i - 1] < ma[i - 1]):  # 데이터 부족도 매수 안 함
+            entry[i] = None
+            continue
+        if vol:
+            size[i] = vol_weight(vol[i - 1], vol_target_pct, min_weight_pct)
+        if a and a[i - 1] is not None:
+            dist[i] = atr_mult * a[i - 1]
+    return entry, size, dist
+
+
 def signals(strategy: str, c: list[Candle], p: dict[str, float]):
     """(entry, exit, intrabar). entry[i]: 봉 i에 살 가격, exit[i]: 봉 i 시작에 보유 중이면 팔 가격. None=신호 없음."""
     n = len(c)
@@ -162,12 +219,14 @@ def signals(strategy: str, c: list[Candle], p: dict[str, float]):
 
 def run(c: list[Candle], entry, exit_, *, start: int = 0, intrabar: bool = False, initial: float = 1_000_000,
         stop_loss_pct: float = 3.0, slippage_pct: float = 0.05, position_pct: float = 100,
-        fee_rate: float = FEE_RATE) -> dict:
-    """봉 start부터 끝까지 시뮬레이션. 결과 지표와 자산 곡선을 돌려준다."""
+        fee_rate: float = FEE_RATE, size: list[float] | None = None,
+        stop_dist: list[float | None] | None = None) -> dict:
+    """봉 start부터 끝까지 시뮬레이션. 결과 지표와 자산 곡선을 돌려준다.
+    size·stop_dist는 enhance()의 결과 (없으면 비중 100%, 고정 % 손절)."""
     if start >= len(c):
         raise ValueError("시뮬레이션할 캔들이 없습니다")
     slip, sl = slippage_pct / 100, stop_loss_pct / 100
-    cash, qty, cost, fill_in, entry_ts, fees = initial, 0.0, 0.0, 0.0, "", 0.0
+    cash, qty, cost, fill_in, entry_ts, fees, stop = initial, 0.0, 0.0, 0.0, "", 0.0, 0.0
     trades: list[Trade] = []
     curve = []
 
@@ -186,20 +245,23 @@ def run(c: list[Candle], entry, exit_, *, start: int = 0, intrabar: bool = False
         bar, stopped = c[i], False
         if qty and exit_[i] is not None:
             sell(exit_[i], bar.ts, "전략 청산")
-        stop = fill_in * (1 - sl)
-        if qty and sl and bar.low <= stop:
+        if qty and stop and bar.low <= stop:
             sell(min(bar.open, stop), bar.ts, "손절")
             stopped = True
-        budget = cash * position_pct / 100
+        budget = cash * position_pct / 100 * (size[i] if size else 1)
         if not qty and not stopped and entry[i] is not None and budget >= MIN_ORDER_KRW:
             fill_in = entry[i] * (1 + slip)
             qty = budget / (fill_in * (1 + fee_rate))
             fee = qty * fill_in * fee_rate
             cash, cost, entry_ts, fees = cash - budget, budget, bar.ts, fees + fee
-            stop = fill_in * (1 - sl)
+            d = stop_dist[i] if stop_dist else None
+            if d is not None and d < fill_in:  # ATR 손절 (실거래와 같이 -20%보다 멀지 않게), 아니면 고정 %
+                stop = max(fill_in - d, fill_in * (1 - MAX_STOP_PCT / 100))
+            else:
+                stop = fill_in * (1 - sl) if sl else 0.0  # 0 = 손절 없음
             # 진입한 봉 안의 손절 (봉 중간 진입이면 위 docstring의 경로 가정)
             low_after_entry = bar.low if not intrabar or bar.high - bar.open < bar.open - bar.low else bar.close
-            if sl and low_after_entry <= stop:
+            if stop and low_after_entry <= stop:
                 sell(stop, bar.ts, "손절")
         curve.append({"t": bar.ts, "equity": cash + qty * bar.close, "hold": initial * bar.close / c[start].open})
     if qty:
@@ -227,9 +289,13 @@ def run(c: list[Candle], entry, exit_, *, start: int = 0, intrabar: bool = False
     }
 
 
-def run_period(c: list[Candle], strategy: str, params: dict[str, float], a: str, b: str, **kw) -> dict:
-    """ts가 [a, b) 인 봉만 시뮬레이션. 그 앞 봉들은 지표 계산(워밍업)에만 쓴다."""
+def run_period(c: list[Candle], strategy: str, params: dict[str, float], a: str, b: str,
+               enhance_opts: dict | None = None, **kw) -> dict:
+    """ts가 [a, b) 인 봉만 시뮬레이션. 그 앞 봉들은 지표 계산(워밍업)에만 쓴다.
+    enhance_opts를 주면 enhance()의 개선 옵션(추세 필터·변동성 비중·ATR 손절)을 적용한다."""
     end = sum(x.ts < b for x in c)
     start = sum(x.ts < a for x in c)
     entry, exit_, intrabar = signals(strategy, c[:end], params)
+    if enhance_opts:
+        entry, kw["size"], kw["stop_dist"] = enhance(c[:end], entry, **enhance_opts)
     return run(c[:end], entry, exit_, start=start, intrabar=intrabar, **kw)

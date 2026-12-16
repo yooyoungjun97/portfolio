@@ -16,7 +16,7 @@ import httpx
 import websockets
 
 from coin_backend import candles, db, live, upbit
-from coin_backend.backtest import Candle
+from coin_backend.backtest import TREND_MA, Candle
 
 WS_URL = "wss://api.upbit.com/websocket/v1"
 RECV_TIMEOUT = 60  # 이 시간 동안 시세가 없으면 끊긴 것으로 보고 재연결 (대상 종목은 모두 체결이 끊이지 않는다)
@@ -28,7 +28,7 @@ STOP_RETRY = timedelta(seconds=3)  # 손절 주문 실패 후 재시도 (손절�
 SYNC_EVERY = timedelta(seconds=60)  # 봇 포지션을 실제 잔고와 맞추는 주기 (직접 매도 대비)
 CRASH_RETRY_SEC = 5  # 예기치 못한 오류 후 루프 재시작 (손절 감시가 멈춰 있지 않게)
 STEP = candles.UNITS[live.UNIT][1]
-WARMUP = live.MA_PARAMS["long"] + 7
+WARMUP = max(live.MA_PARAMS["long"], TREND_MA) + 7  # MA200 추세 필터까지 계산할 수 있게
 log = logging.getLogger(__name__)
 
 
@@ -135,7 +135,7 @@ class Engine:
         never = datetime.min.replace(tzinfo=UTC)
         # 종목별 루프 상태: 봉·캔들 캐시·재시도 시각이 서로 섞이지 않게 (한 종목 실패가 다른 종목을 막지 않는다)
         loop = {m: {"bar": None, "completed": None, "next_candle": never, "next_order": never, "next_stop": never,
-                    "next_sync": never, "last": 0.0} for m in live.MARKETS}
+                    "next_sync": never, "last": 0.0, "ind": None} for m in live.MARKETS}
         prices: dict[str, float] = {}
         try:
             async for market, price in self.feed(live.MARKETS, self.status):
@@ -148,10 +148,11 @@ class Engine:
                 view["last_price"], view["last_tick_at"] = price, now.isoformat()
                 cur = candles.floor_time(now, STEP)
                 if cur != st["bar"]:
-                    st["completed"], st["bar"] = None, cur
+                    st["completed"], st["ind"], st["bar"] = None, None, cur
                 if st["completed"] is None and now >= st["next_candle"]:
                     try:
                         st["completed"] = await asyncio.to_thread(self.candle_loader, market, cur)
+                        st["ind"] = live.indicators(st["completed"])
                         view["error"] = None
                     except Exception as e:  # 어떤 오류든 손절 감시는 멈추지 않는다
                         st["next_candle"] = now + CANDLE_RETRY
@@ -169,7 +170,7 @@ class Engine:
                     events = await asyncio.to_thread(self._tick, market, price, now, entry, exit_, bar_ts,
                                                      now >= st["next_stop"], now >= st["next_order"], sync,
                                                      dict(prices),
-                                                     {m: v["signal"] for m, v in self.markets.items()})
+                                                     {m: v["signal"] for m, v in self.markets.items()}, st["ind"])
                     view["note"] = events[0] if events else None
                     self.last_events = (events + self.last_events)[:10] if events else self.last_events
                 except live.OrderBlocked as e:
@@ -194,9 +195,16 @@ class Engine:
 
     def _tick(self, market: str, price: float, now: datetime, entry: bool, exit_: bool, bar_ts: str,
               stop_ok: bool, strategy_ok: bool, sync: bool, prices: dict[str, float],
-              signals: dict[str, dict | None]) -> list[str]:
+              signals: dict[str, dict | None], ind: dict | None = None) -> list[str]:
         with closing(db.connect()) as conn:
             t = live.Trader(conn, self.broker, market=market)
             if sync and t.position() and t.enabled() and not t.killed():
                 t.sync_position()
-            return t.on_tick(price, now, entry, exit_, bar_ts, stop_ok, strategy_ok, prices, signals)
+            events = t.on_tick(price, now, entry, exit_, bar_ts, stop_ok, strategy_ok, prices, signals, ind)
+            if sync and t.enabled() and not t.killed():
+                # 손절 판단 뒤에, 어떤 실패도 삼킨다: 드로다운 갱신 때문에 손절이 늦거나 루프가 죽으면 안 된다 (매수 직전 재확인)
+                try:
+                    t.update_drawdown(prices | {market: price}, now)
+                except Exception as e:
+                    log.warning("드로다운 갱신 실패: %s", e)
+            return events

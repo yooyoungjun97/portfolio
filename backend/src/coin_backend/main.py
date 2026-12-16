@@ -1,6 +1,7 @@
 """FastAPI 앱. 조회·백테스트·실거래 엔진 (주문은 live.py 안전장치를 거쳐서만, 기본 꺼짐)."""
 
 import asyncio
+import json
 import logging
 import os
 from contextlib import asynccontextmanager, closing
@@ -316,6 +317,14 @@ class LiveConfigUpdate(BaseModel):
     trade_budget_krw: float | None = Field(None, ge=10_000, le=1e10)
     stop_loss_pct: float | None = Field(None, gt=0, le=20)  # 손절은 끌 수 없다
     daily_loss_limit_pct: float | None = Field(None, gt=0, le=50)
+    vol_sizing: bool | None = None
+    target_vol_pct: float | None = Field(None, ge=5, le=200)
+    min_weight_pct: float | None = Field(None, ge=5, le=100)
+    stop_mode: Literal["fixed", "atr"] | None = None
+    atr_mult: float | None = Field(None, ge=0.5, le=5)
+    trend_filter: bool | None = None
+    drawdown_guard: bool | None = None
+    drawdown_limit_pct: float | None = Field(None, ge=2, le=50)
 
 
 @app.get("/api/live/status")
@@ -338,7 +347,7 @@ async def live_status():
                     "pending_order": tm.pending(),
                     "position": dict(pos) | {
                         "current_price": price,
-                        "stop_price": pos["avg_buy_price"] * (1 - t.cfg.stop_loss_pct / 100),
+                        "stop_price": tm.stop_price(pos),
                         "unrealized_pnl": tm.unrealized(price) if price else None,
                     } if pos else None,
                 })
@@ -350,6 +359,7 @@ async def live_status():
                 "enabled": t.enabled(),
                 "killed": t.killed(),
                 "halted_today": t.halted(now),
+                "drawdown": t.drawdown() if t.cfg.drawdown_guard else None,
                 "running": engine.running,
                 "connected": engine.status["connected"],
                 "reconnects": engine.status["reconnects"],
@@ -357,7 +367,7 @@ async def live_status():
                 "markets": markets,
                 "rules": {"markets": list(live.MARKETS), "unit": live.UNIT, "ma": live.MA_PARAMS},
                 "config": asdict(t.cfg),
-                "orders": [dict(r) for r in orders],
+                "orders": [dict(r) | {"detail": json.loads(r["detail"]) if r["detail"] else None} for r in orders],
                 "logs": [dict(r) for r in logs],
                 "confirm_phrase": live.CONFIRM_PHRASE,
             }
@@ -430,7 +440,21 @@ async def live_config(req: LiveConfigUpdate):
     if engine.running:
         raise HTTPException(409, "실거래를 끈 뒤 설정을 바꾸세요")
     with closing(db.connect()) as conn:
-        cfg = replace(live.load_config(conn), **req.model_dump(exclude_none=True))
+        old = live.load_config(conn)
+        cfg = replace(old, **req.model_dump(exclude_none=True))
         live.save_config(conn, cfg)
+        if cfg.drawdown_guard and not old.drawdown_guard:  # 새로 켜면 예전 고점이 아니라 지금부터 잰다
+            db.set_setting(conn, live.DRAWDOWN_KEY, "")
         db.add_log(conn, "info", f"[실거래] 설정 변경: {asdict(cfg)}")
+    return await live_status()
+
+
+@app.post("/api/live/drawdown/reset")
+async def live_drawdown_reset(req: Confirm):
+    """드로다운 킬스위치 해제: 고점을 지우고 다음 갱신 때 현재 자산을 새 고점으로 잡는다."""
+    if req.confirm != "고점 재설정":
+        raise HTTPException(400, "확인 문구가 다릅니다: '고점 재설정'을 입력하세요")
+    with closing(db.connect()) as conn:
+        db.set_setting(conn, live.DRAWDOWN_KEY, "")
+        db.add_log(conn, "warning", "[실거래] 드로다운 고점 재설정 (신규 매수 중단 해제)")
     return await live_status()

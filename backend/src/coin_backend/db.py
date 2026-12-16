@@ -18,13 +18,15 @@ CREATE TABLE IF NOT EXISTS trades (
     fee           REAL NOT NULL DEFAULT 0,
     realized_pnl  REAL,                       -- 매도일 때만
     reason        TEXT,                       -- 매매 이유
-    is_paper      INTEGER NOT NULL DEFAULT 1  -- 1=페이퍼, 0=실거래
+    is_paper      INTEGER NOT NULL DEFAULT 1, -- 1=페이퍼, 0=실거래
+    detail        TEXT                        -- 신호 근거 JSON (MA·변동성·비중·손절 기준)
 );
 CREATE TABLE IF NOT EXISTS positions (
     market        TEXT PRIMARY KEY,
     quantity      REAL NOT NULL,
     avg_buy_price REAL NOT NULL,
-    entered_at    TEXT NOT NULL
+    entered_at    TEXT NOT NULL,
+    stop_price    REAL                        -- ATR 손절가 (진입 때 고정). NULL이면 고정 % 손절
 );
 CREATE TABLE IF NOT EXISTS daily_snapshots (
     date             TEXT NOT NULL,           -- KST 날짜 YYYY-MM-DD
@@ -75,9 +77,17 @@ def connect(path: Path | str | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _cols(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
-    """3단계까지의 daily_snapshots(date만 PK, 실계좌 전용)에 is_paper를 붙인다."""
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(daily_snapshots)")}
+    """옛 DB에 새 열을 붙인다. 3단계까지의 daily_snapshots(date만 PK, 실계좌 전용)에는 is_paper를 붙인다."""
+    for table, col, typ in (("trades", "detail", "TEXT"), ("positions", "stop_price", "REAL")):
+        if col not in _cols(conn, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+            conn.commit()
+    cols = _cols(conn, "daily_snapshots")
     if "is_paper" in cols:
         return
     conn.executescript(

@@ -6,7 +6,17 @@ type Config = {
   trade_budget_krw: number
   stop_loss_pct: number
   daily_loss_limit_pct: number
+  vol_sizing: boolean
+  target_vol_pct: number
+  min_weight_pct: number
+  stop_mode: 'fixed' | 'atr'
+  atr_mult: number
+  trend_filter: boolean
+  drawdown_guard: boolean
+  drawdown_limit_pct: number
 }
+// 매매 근거 (백엔드 trades.detail)
+type Detail = Partial<{ close: number | null; ma_short: number | null; ma_long: number | null; ma200: number | null; vol20: number | null; atr14: number | null; weight: number; amount: number; stop_mode: string; stop_price: number | null }>
 type Position = { quantity: number; avg_buy_price: number; entered_at: string; current_price: number | null; stop_price: number; unrealized_pnl: number | null }
 type Market = {
   market: string
@@ -18,12 +28,13 @@ type Market = {
   pending_order: { side: string; reason: string } | null
   position: Position | null
 }
-type Order = { id: number; executed_at: string; market: string; side: 'buy' | 'sell'; price: number; quantity: number; fee: number; realized_pnl: number | null; reason: string }
+type Order = { id: number; executed_at: string; market: string; side: 'buy' | 'sell'; price: number; quantity: number; fee: number; realized_pnl: number | null; reason: string; detail: Detail | null }
 type Status = {
   has_keys: boolean
   enabled: boolean
   killed: boolean
   halted_today: boolean
+  drawdown: { peak: number; equity: number; at: string; halted: boolean } | null
   running: boolean
   connected: boolean
   reconnects: number
@@ -57,6 +68,31 @@ async function call(path: string, method = 'GET', body?: unknown): Promise<Statu
 const budgetText = (c: Config) => (c.budget_mode === 'all' ? '원화 잔고 전액 (99.9%)' : `고정 ${won(c.trade_budget_krw)}까지`)
 const ruleText = (s: Status) =>
   `일봉 ${s.rules.ma.short}/${s.rules.ma.long} 이동평균 교차 · 매수 신호 시 운용 자금 전부${s.rules.markets.length > 1 ? ` · 한 번에 한 종목만 보유 · 같은 날 동시 신호면 ${s.rules.markets.map((m) => m.replace('KRW-', '')).join(' > ')} 우선` : ''}`
+const optionsText = (c: Config) =>
+  [
+    c.vol_sizing && `변동성 비중(목표 ${c.target_vol_pct}%, 하한 ${c.min_weight_pct}%)`,
+    c.stop_mode === 'atr' && `ATR ${c.atr_mult}× 손절`,
+    c.trend_filter && 'MA200 추세 필터',
+    c.drawdown_guard && `드로다운 -${c.drawdown_limit_pct}% 매수 중단`,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+const stopText = (c: Config) => (c.stop_mode === 'atr' ? `ATR ${c.atr_mult}× (없으면 -${c.stop_loss_pct}%)` : `-${c.stop_loss_pct}%`)
+const detailText = (d: Detail | null) => {
+  if (!d) return ''
+  const n = (v: number | null | undefined, f: (x: number) => string) => (v == null ? null : f(v))
+  return [
+    n(d.ma_short, (v) => `단기선 ${price(v)}`),
+    n(d.ma_long, (v) => `장기선 ${price(v)}`),
+    n(d.ma200, (v) => `MA200 ${price(v)}`),
+    n(d.vol20, (v) => `변동성 ${v.toFixed(0)}%`),
+    n(d.weight, (v) => `비중 ${(v * 100).toFixed(0)}%`),
+    n(d.amount, (v) => `주문 ${won(v)}`),
+    n(d.stop_price, (v) => `손절가 ${price(v)}${d.stop_mode === 'atr' ? ' (ATR)' : ''}`),
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
 const signalText = (m: Market) => (!m.signal ? '–' : m.signal.entry ? '매수' : m.signal.exit ? '매도' : '없음')
 
 export default function LivePanel() {
@@ -94,7 +130,7 @@ export default function LivePanel() {
   const enable = () => {
     if (!s) return
     const typed = window.prompt(
-      `실제 돈으로 주문이 나갑니다.\n\n종목 ${s.markets.map((m) => m.market).join(', ')}\n${ruleText(s)}\n운용 자금: ${budgetText(s.config)}\n손절 -${s.config.stop_loss_pct}% · 일일 손실 한도 -${s.config.daily_loss_limit_pct}%\n\n계속하려면 '${s.confirm_phrase}'를 입력하세요.`,
+      `실제 돈으로 주문이 나갑니다.\n\n종목 ${s.markets.map((m) => m.market).join(', ')}\n${ruleText(s)}\n운용 자금: ${budgetText(s.config)}\n손절 ${stopText(s.config)} · 일일 손실 한도 -${s.config.daily_loss_limit_pct}%\n개선 옵션: ${optionsText(s.config) || '없음'}\n\n계속하려면 '${s.confirm_phrase}'를 입력하세요.`,
     )
     if (typed === null) return
     run(() => call('/api/live/enable', 'POST', { confirm: typed }))
@@ -102,6 +138,10 @@ export default function LivePanel() {
   const release = () => {
     const typed = window.prompt("긴급 정지를 해제합니다. 해제해도 실거래는 꺼진 상태이며 다시 활성화해야 주문이 나갑니다.\n\n'정지 해제'를 입력하세요.")
     if (typed !== null) run(() => call('/api/live/kill/release', 'POST', { confirm: typed }))
+  }
+  const resetPeak = () => {
+    const typed = window.prompt("현재 자산을 새 고점으로 잡고 신규 매수 중단을 해제합니다.\n\n'고점 재설정'을 입력하세요.")
+    if (typed !== null) run(() => call('/api/live/drawdown/reset', 'POST', { confirm: typed }))
   }
 
   return (
@@ -124,8 +164,22 @@ export default function LivePanel() {
             )}
             {/* 긴급 정지는 확인 없이 즉시 */}
             <button className="danger" onClick={() => run(() => call('/api/live/kill', 'POST'))} disabled={busy || s.killed}>긴급 정지</button>
-            <span className="note">{ruleText(s)} · 운용 자금 {budgetText(s.config)} · 손절 -{s.config.stop_loss_pct}% · 일일 한도 -{s.config.daily_loss_limit_pct}%</span>
+            <span className="note">{ruleText(s)} · 운용 자금 {budgetText(s.config)} · 손절 {stopText(s.config)} · 일일 한도 -{s.config.daily_loss_limit_pct}%
+              {optionsText(s.config) && ` · ${optionsText(s.config)}`}
+            </span>
           </div>
+          {s.drawdown && (
+            <p className={s.drawdown.halted ? 'error' : 'note'} role={s.drawdown.halted ? 'alert' : undefined}>
+              {s.drawdown.halted ? '드로다운 한도 도달 — 신규 매수 중단 (손절·매도는 계속)' : '드로다운 감시 중'} · 고점 {won(s.drawdown.peak)} · 최근 자산{' '}
+              {won(s.drawdown.equity)} ({((s.drawdown.equity / s.drawdown.peak - 1) * 100).toFixed(1)}%) · 한도 -{s.config.drawdown_limit_pct}%
+              {s.drawdown.halted && (
+                <>
+                  {' '}
+                  <button onClick={resetPeak} disabled={busy}>고점 재설정</button>
+                </>
+              )}
+            </p>
+          )}
           {!s.has_keys && <p className="note">.env에 업비트 키(자산조회·주문하기 권한)가 있어야 켤 수 있습니다.</p>}
           {!s.running && !s.killed && <ConfigForm key={JSON.stringify(s.config)} cfg={s.config} disabled={busy} onSave={(c) => run(() => call('/api/live/config', 'PUT', c))} />}
 
@@ -177,6 +231,7 @@ export default function LivePanel() {
                   <th scope="col">수수료</th>
                   <th scope="col">실현 손익</th>
                   <th scope="col">이유</th>
+                  <th scope="col">근거</th>
                 </tr>
               </thead>
               <tbody>
@@ -190,6 +245,7 @@ export default function LivePanel() {
                     <td>{won(o.fee)}</td>
                     <td className={o.realized_pnl === null ? '' : tone(o.realized_pnl)}>{o.realized_pnl === null ? '–' : signedWon(o.realized_pnl)}</td>
                     <td className="reason">{o.reason}</td>
+                    <td className="reason">{detailText(o.detail)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -264,6 +320,46 @@ function ConfigForm({ cfg, disabled, onSave }: { cfg: Config; disabled: boolean;
           일일 손실 한도 %
           <input type="number" min={0.5} max={50} step={0.5} value={c.daily_loss_limit_pct} onChange={(e) => setC({ ...c, daily_loss_limit_pct: Number(e.target.value) })} />
         </label>
+        <label>
+          손절 방식
+          <select value={c.stop_mode} onChange={(e) => setC({ ...c, stop_mode: e.target.value as Config['stop_mode'] })}>
+            <option value="fixed">고정 %</option>
+            <option value="atr">ATR(14) 배수</option>
+          </select>
+        </label>
+        {c.stop_mode === 'atr' && (
+          <label>
+            ATR 배수
+            <input type="number" min={0.5} max={5} step={0.5} value={c.atr_mult} onChange={(e) => setC({ ...c, atr_mult: Number(e.target.value) })} />
+          </label>
+        )}
+        <label>
+          <input type="checkbox" checked={c.vol_sizing} onChange={(e) => setC({ ...c, vol_sizing: e.target.checked })} /> 변동성 비중 조절
+        </label>
+        {c.vol_sizing && (
+          <>
+            <label>
+              목표 변동성 % (연)
+              <input type="number" min={5} max={200} step={5} value={c.target_vol_pct} onChange={(e) => setC({ ...c, target_vol_pct: Number(e.target.value) })} />
+            </label>
+            <label>
+              비중 하한 %
+              <input type="number" min={5} max={100} step={5} value={c.min_weight_pct} onChange={(e) => setC({ ...c, min_weight_pct: Number(e.target.value) })} />
+            </label>
+          </>
+        )}
+        <label>
+          <input type="checkbox" checked={c.trend_filter} onChange={(e) => setC({ ...c, trend_filter: e.target.checked })} /> MA200 추세 필터
+        </label>
+        <label>
+          <input type="checkbox" checked={c.drawdown_guard} onChange={(e) => setC({ ...c, drawdown_guard: e.target.checked })} /> 드로다운 매수 중단
+        </label>
+        {c.drawdown_guard && (
+          <label>
+            고점 대비 한도 %
+            <input type="number" min={2} max={50} step={1} value={c.drawdown_limit_pct} onChange={(e) => setC({ ...c, drawdown_limit_pct: Number(e.target.value) })} />
+          </label>
+        )}
         <button type="submit" disabled={disabled || !changed}>저장</button>
       </fieldset>
     </form>
