@@ -113,12 +113,12 @@ def candles_from(closes):
 
 def test_signal_golden_and_dead_cross():
     flat = [100.0] * 25
-    up = candles_from(flat[:-1] + [130])  # 마지막 완성 봉에서 3일선이 10일선 위로
+    up = candles_from(flat[:-1] + [130])  # 마지막 완성 봉에서 5일선이 20일선 위로
     assert live.signal(up, "now", 1) == (True, False)
-    down = candles_from([100.0] * 20 + [120] * 5 + [10])  # 위에 있던 3일선이 아래로
+    down = candles_from([100.0] * 20 + [120] * 5 + [10])  # 위에 있던 5일선이 아래로
     assert live.signal(down, "now", 1) == (False, True)
     assert live.signal(candles_from(flat), "now", 1) == (False, False)
-    assert live.signal(candles_from(flat[:5]), "now", 1) == (False, False)  # 데이터 부족
+    assert live.signal(candles_from(flat[:10]), "now", 1) == (False, False)  # 데이터 부족
 
 
 # ---- 운용 자금 상한 ----
@@ -137,7 +137,7 @@ def test_buy_amount_fixed_mode_caps():
 def test_buy_all_mode_order_body(conn):
     b = FakeBroker(krw=1_000_000)
     acts = trader(conn, b).on_tick(b.price, T0, True, False, BAR)
-    assert acts == ["KRW-BTC 이동평균 상향 돌파 (3일선 > 10일선) — 시장가 매수"]
+    assert acts == ["KRW-BTC 이동평균 상향 돌파 (5일선 > 20일선) — 시장가 매수"]
     body = b.orders[0]
     assert {k: body[k] for k in ("market", "side", "ord_type", "price")} == {
         "market": "KRW-BTC", "side": "bid", "ord_type": "price", "price": "999000"}  # 원화 잔고 전액(99.9%)
@@ -198,7 +198,7 @@ def test_strategy_sell_on_dead_cross(conn):
     t = trader(conn, b)
     t.on_tick(b.price, T0, True, False, BAR)
     acts = t.on_tick(b.price, T0 + timedelta(days=1), False, True, NEXT_BAR)
-    assert acts == ["KRW-BTC 이동평균 하향 돌파 (3일선 < 10일선) — 전량 매도"] and t.position() is None
+    assert acts == ["KRW-BTC 이동평균 하향 돌파 (5일선 < 20일선) — 전량 매도"] and t.position() is None
 
 
 # ---- 일일 손실 한도 ----
@@ -489,12 +489,26 @@ def test_jwt_query_hash_matches_upbit_spec(monkeypatch):
     assert "query_hash" not in jwt.decode(real_auth()["Authorization"][7:], "x" * 64, algorithms=["HS512"])
 
 
-# ---- 다중 종목 (KRW-BTC, KRW-ETH, KRW-SOL, KRW-XRP) ----
+# ---- 다중 종목 ----
+# 실거래 기본은 KRW-BTC 단일(운영자 결정 2026-12-16)이지만 다종목 코드는 남겨두므로 4종목으로 바꿔 검증한다.
+
+FOUR = ("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP")
+
+
+@pytest.fixture
+def four_markets(monkeypatch):
+    monkeypatch.setattr(live, "MARKETS", FOUR)
+
+
+def test_default_is_btc_only_ma_5_20():
+    assert live.MARKETS == ("KRW-BTC",) and live.MA_PARAMS == {"short": 5, "long": 20}
+
 
 def eth(conn, b, **cfg):
     return trader(conn, b, market="KRW-ETH", **cfg)
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_first_signal_takes_all_and_other_market_is_ignored_while_held(conn):
     b = FakeBroker(krw=1_000_000)
     et, btc = eth(conn, b), trader(conn, b)
@@ -515,6 +529,7 @@ def sig(entry, bar=BAR):
     return {"bar": bar, "entry": entry, "exit": False}
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_same_day_signals_btc_has_priority(conn):
     b = FakeBroker()
     et = eth(conn, b)
@@ -530,14 +545,15 @@ def test_same_day_signals_btc_has_priority(conn):
     assert [o["market"] for o in b.orders] == ["KRW-BTC"]
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_eth_buys_when_btc_has_no_signal_today(conn):
     b = FakeBroker()
     eth(conn, b).on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": sig(False), "KRW-ETH": sig(True)})
     assert [o["market"] for o in b.orders] == ["KRW-ETH"]
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_four_market_priority_btc_eth_sol_xrp(conn):
-    assert live.MARKETS == ("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP")
     b = FakeBroker()
     sol, xrp = trader(conn, b, market="KRW-SOL"), trader(conn, b, market="KRW-XRP")
     no = {"KRW-BTC": sig(False), "KRW-ETH": sig(False)}
@@ -554,6 +570,7 @@ def test_four_market_priority_btc_eth_sol_xrp(conn):
     assert acts == ["KRW-XRP 보유 중 — KRW-SOL 매수 신호 무시"]
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_daily_loss_limit_is_account_wide(conn):
     b = FakeBroker()
     btc, et = trader(conn, b), eth(conn, b)
@@ -569,6 +586,7 @@ def test_daily_loss_limit_is_account_wide(conn):
     assert len(b.orders) == n and et.position() is not None
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_daily_loss_waits_for_all_held_prices(conn):
     b = FakeBroker()
     trader(conn, b).on_tick(b.price, T0, True, False, BAR)
@@ -578,6 +596,7 @@ def test_daily_loss_waits_for_all_held_prices(conn):
     assert et.today_pnl({"KRW-ETH": b.eth_price, "KRW-BTC": b.price}, T0) is not None
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_pending_in_one_market_blocks_other_buys_not_stop_loss(conn):
     b = FakeBroker()
     et = eth(conn, b)
@@ -595,6 +614,7 @@ def test_pending_in_one_market_blocks_other_buys_not_stop_loss(conn):
     assert et.position() is None
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_kill_switch_blocks_every_market(conn):
     b = FakeBroker()
     trader(conn, b).on_tick(b.price, T0, True, False, BAR)
@@ -605,6 +625,7 @@ def test_kill_switch_blocks_every_market(conn):
     assert len(b.orders) == 1
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_lost_eth_response_reconciled_per_market(conn):
     b = FakeBroker()
     b.fill = False
@@ -626,6 +647,7 @@ def test_legacy_single_market_keys_move_to_btc(conn):
     assert db.get_setting(conn, live.PENDING_KEY) is None
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_engine_trades_both_markets_independently(tmp_db):
     b = FakeBroker()
     with closing(db.connect()) as c:
@@ -647,13 +669,15 @@ def test_engine_trades_both_markets_independently(tmp_db):
     assert e.markets["KRW-ETH"]["last_price"] == b.eth_price
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_api_status_per_market(api):
     s = api.get("/api/live/status").json()
     assert [m["market"] for m in s["markets"]] == ["KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP"]
-    assert s["rules"]["ma"] == {"short": 3, "long": 10}
+    assert s["rules"]["ma"] == {"short": 5, "long": 20}
     assert "allocation" not in s["config"] and all(m["position"] is None for m in s["markets"])
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_daily_loss_counts_midnight_gain_of_market_sold_today(conn):
     b = FakeBroker()
     et = eth(conn, b, stop_loss_pct=50)
@@ -675,6 +699,7 @@ def test_legacy_day_base_keeps_btc_baseline(conn):
     assert json.loads(db.get_setting(conn, live.DAY_BASE_KEY))["unrealized"] == {"KRW-BTC": -40_000}
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_engine_same_day_signals_buy_btc_even_if_eth_tick_first(tmp_db):
     b = FakeBroker()
     with closing(db.connect()) as c:
@@ -693,6 +718,7 @@ def test_engine_same_day_signals_buy_btc_even_if_eth_tick_first(tmp_db):
     assert "보유 중" in e.markets["KRW-ETH"]["note"]
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_unsellable_dust_does_not_freeze_other_markets(conn):
     b = FakeBroker(krw=10_000)
     btc = trader(conn, b)
@@ -706,6 +732,7 @@ def test_unsellable_dust_does_not_freeze_other_markets(conn):
     assert [o["market"] for o in b.orders] == ["KRW-BTC", "KRW-ETH"]
 
 
+@pytest.mark.usefixtures("four_markets")
 def test_after_same_bar_stop_loss_eth_may_buy_but_btc_not_again(conn):
     b = FakeBroker()
     btc, et = trader(conn, b), eth(conn, b)

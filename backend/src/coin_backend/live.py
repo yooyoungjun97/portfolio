@@ -1,14 +1,14 @@
 """실거래 매매 규칙과 주문 안전장치. 네트워크는 broker(기본 upbit 모듈)로만 — 테스트는 가짜 broker를 넣는다.
 
 확정 규칙 (뮤즈 설계, 운영자 지시):
-- 종목 KRW-BTC, KRW-ETH, KRW-SOL, KRW-XRP. 종목마다 따로 판단한다: 일봉(KST 09:00 시작), 3일선이 10일선을 상향 돌파한 다음 봉부터
+- 종목 KRW-BTC 단일 (운영자 결정 2026-12-16 — 다종목 코드는 남겨두고 MARKETS만 BTC). 종목마다 따로 판단한다: 일봉(KST 09:00 시작), 5일선이 20일선을 상향 돌파한 다음 봉부터
   시장가 매수 (보유 중이면 추가 매수 없음), 하향 돌파한 다음 봉에 전량 시장가 매도.
 - 손절: 종목별 매수 체결 평균가 대비 -3%에 닿으면 즉시 그 종목 전량 시장가 매도 (실시간 시세).
 - 일일 손실 한도는 계좌 전체 기준: 오늘(KST) 전 종목 실현 + 미실현 변화가 운용 자금의 -5%에 닿으면
   그날 모든 종목의 신규 매수·전략 매도 중단 (손절만 유지).
 - 한 번에 한 종목만 보유: 매수 신호가 먼저 온 종목에 원화 잔고 전액(99.9%, 수수료 여유)을 넣는다.
   어느 종목이든 보유 중이면 다른 종목 매수 신호는 무시하고, 보유 종목을 판 뒤에야 다른 종목을 산다.
-  같은 봉(같은 날)에 여러 종목 매수 신호가 함께 나면 MARKETS 순서(BTC > ETH > SOL > XRP)가 우선한다.
+  같은 봉(같은 날)에 여러 종목 매수 신호가 함께 나면 MARKETS 순서가 우선한다 (다종목일 때만 해당).
   '고정' 모드면 trade_budget_krw까지만 (잔고의 99.9%도 넘지 않음).
 - 최소 주문 5,000원 미만은 주문하지 않는다.
 
@@ -39,9 +39,9 @@ from coin_backend.backtest import MIN_ORDER_KRW, Candle, signals
 from coin_backend.pnl import FEE_RATE, realized_pnl
 
 KST = ZoneInfo("Asia/Seoul")
-MARKETS = ("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP")  # 순서 = 같은 날 동시 매수 신호의 우선순위
+MARKETS = ("KRW-BTC",)  # 다종목 가능 — 순서 = 같은 날 동시 매수 신호의 우선순위
 UNIT = "day"
-MA_PARAMS = {"short": 3, "long": 10}
+MA_PARAMS = {"short": 5, "long": 20}
 ALL_IN_RATIO = 0.999  # 매수는 사용 가능 원화의 99.9%까지 (수수료 0.05% 여유)
 
 ENABLED_KEY = "live_enabled"  # "1"일 때만 주문. 대시보드에서 확인 후 켠다

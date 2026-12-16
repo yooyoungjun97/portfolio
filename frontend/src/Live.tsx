@@ -56,7 +56,7 @@ async function call(path: string, method = 'GET', body?: unknown): Promise<Statu
 
 const budgetText = (c: Config) => (c.budget_mode === 'all' ? '원화 잔고 전액 (99.9%)' : `고정 ${won(c.trade_budget_krw)}까지`)
 const ruleText = (s: Status) =>
-  `종목별 일봉 ${s.rules.ma.short}/${s.rules.ma.long} 이동평균 교차 · 한 번에 한 종목만 보유 · 먼저 매수 신호가 난 종목에 운용 자금 전부 · 같은 날 동시 신호면 ${s.rules.markets.map((m) => m.replace('KRW-', '')).join(' > ')} 우선`
+  `일봉 ${s.rules.ma.short}/${s.rules.ma.long} 이동평균 교차 · 매수 신호 시 운용 자금 전부${s.rules.markets.length > 1 ? ` · 한 번에 한 종목만 보유 · 같은 날 동시 신호면 ${s.rules.markets.map((m) => m.replace('KRW-', '')).join(' > ')} 우선` : ''}`
 const signalText = (m: Market) => (!m.signal ? '–' : m.signal.entry ? '매수' : m.signal.exit ? '매도' : '없음')
 
 export default function LivePanel() {

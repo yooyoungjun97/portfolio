@@ -145,7 +145,7 @@ def test_rsi_reversal_buys_on_recovery_from_oversold():
 
 
 def test_resolve_params():
-    assert bt.resolve_params("ma_cross", {}) == {"short": 3, "long": 10}
+    assert bt.resolve_params("ma_cross", {}) == {"short": 5, "long": 20}
     for strategy, given in [("ma_cross", {"short": 30, "long": 20}), ("ma_cross", {"x": 1}),
                             ("ma_cross", {"short": 5.5, "long": 5.9}),
                             ("volatility_breakout", {"k": 5}), ("nope", {})]:

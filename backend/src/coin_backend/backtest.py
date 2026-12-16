@@ -52,7 +52,7 @@ STRATEGIES = {
     "ma_cross": {
         "name": "이동평균 교차",
         "description": "단기 이평이 장기 이평을 상향 돌파하면 매수, 하향 돌파하면 매도 (다음 봉 시가 체결)",
-        "params": [_param("short", "단기 기간", 3, 2, 100, 1), _param("long", "장기 기간", 10, 3, 300, 1)],
+        "params": [_param("short", "단기 기간", 5, 2, 100, 1), _param("long", "장기 기간", 20, 3, 300, 1)],
     },
     "rsi_reversal": {
         "name": "RSI 역추세",
