@@ -220,15 +220,24 @@ def signals(strategy: str, c: list[Candle], p: dict[str, float]):
 def run(c: list[Candle], entry, exit_, *, start: int = 0, intrabar: bool = False, initial: float = 1_000_000,
         stop_loss_pct: float = 3.0, slippage_pct: float = 0.05, position_pct: float = 100,
         fee_rate: float = FEE_RATE, size: list[float] | None = None,
-        stop_dist: list[float | None] | None = None) -> dict:
+        stop_dist: list[float | None] | None = None, daily_loss_limit_pct: float = 0,
+        drawdown_limit_pct: float = 0) -> dict:
     """봉 start부터 끝까지 시뮬레이션. 결과 지표와 자산 곡선을 돌려준다.
-    size·stop_dist는 enhance()의 결과 (없으면 비중 100%, 고정 % 손절)."""
+    size·stop_dist는 enhance()의 결과 (없으면 비중 100%, 고정 % 손절).
+    실거래 가드 (0=끔, live.py와 같은 규칙을 일봉으로 근사):
+    - drawdown_limit_pct: 자산이 고점 대비 이만큼 떨어지면 이후 신규 매수 영구 중단 (실거래는 수동 재설정 전까지). 손절·청산은 계속.
+      봉 안 최저 자산(저가 평가)을 직전 고점과 비교하고, 고점은 봉 안 최고 자산(고가 평가)으로 갱신한다.
+    - daily_loss_limit_pct: 한 봉 동안 자산이 봉 시작(직전 종가) 대비 이만큼 줄면 다음 봉 시가의 전략 매매를 그 봉 종가로 미룬다.
+      실거래는 KST 자정(봉 중간)에 기준을 다시 잡고 한도도 풀린다. 그래서 09~24시에 닿은 한도는 다음 봉 시가 매매를 막지 않고,
+      00~09시에 닿았으면 자정까지만 막는다. 이 근사는 지연을 과하게 적용하며 결과를 어느 쪽으로든 바꿀 수 있다 (보수적이지 않음).
+      shortcut: 일봉으로는 닿은 시각을 모름, 분봉 백테스트가 생기면 정확히 재현."""
     if start >= len(c):
         raise ValueError("시뮬레이션할 캔들이 없습니다")
     slip, sl = slippage_pct / 100, stop_loss_pct / 100
     cash, qty, cost, fill_in, entry_ts, fees, stop = initial, 0.0, 0.0, 0.0, "", 0.0, 0.0
     trades: list[Trade] = []
     curve = []
+    peak, day_halt, dd_halted_at, daily_hits = initial, False, None, 0
 
     def sell(price, ts, reason):
         nonlocal cash, qty, fees
@@ -241,28 +250,50 @@ def run(c: list[Candle], entry, exit_, *, start: int = 0, intrabar: bool = False
         trades.append(Trade(entry_ts, ts, fill_in, fill, qty, pnl, pnl / cost * 100, reason))
         qty = 0.0
 
+    def buy(price, i):
+        nonlocal cash, qty, cost, fill_in, entry_ts, fees, stop
+        budget = cash * position_pct / 100 * (size[i] if size else 1)
+        if budget < MIN_ORDER_KRW:
+            return False
+        fill_in = price * (1 + slip)
+        qty = budget / (fill_in * (1 + fee_rate))
+        fee = qty * fill_in * fee_rate
+        cash, cost, entry_ts, fees = cash - budget, budget, c[i].ts, fees + fee
+        d = stop_dist[i] if stop_dist else None
+        if d is not None and d < fill_in:  # ATR 손절 (실거래와 같이 -20%보다 멀지 않게), 아니면 고정 %
+            stop = max(fill_in - d, fill_in * (1 - MAX_STOP_PCT / 100))
+        else:
+            stop = fill_in * (1 - sl) if sl else 0.0  # 0 = 손절 없음
+        return True
+
     for i in range(start, len(c)):
         bar, stopped = c[i], False
-        if qty and exit_[i] is not None:
+        base = curve[-1]["equity"] if curve else cash  # 일일 한도 기준: 봉 시작(직전 종가) 자산
+        deferred, day_halt = day_halt, False
+        if qty and exit_[i] is not None and not deferred:
             sell(exit_[i], bar.ts, "전략 청산")
+        hi = cash + qty * bar.high  # 손절 전 보유분 고가 평가 (손절된 봉의 고가도 고점에 반영)
+        low = bar.low
         if qty and stop and bar.low <= stop:
             sell(min(bar.open, stop), bar.ts, "손절")
             stopped = True
-        budget = cash * position_pct / 100 * (size[i] if size else 1)
-        if not qty and not stopped and entry[i] is not None and budget >= MIN_ORDER_KRW:
-            fill_in = entry[i] * (1 + slip)
-            qty = budget / (fill_in * (1 + fee_rate))
-            fee = qty * fill_in * fee_rate
-            cash, cost, entry_ts, fees = cash - budget, budget, bar.ts, fees + fee
-            d = stop_dist[i] if stop_dist else None
-            if d is not None and d < fill_in:  # ATR 손절 (실거래와 같이 -20%보다 멀지 않게), 아니면 고정 %
-                stop = max(fill_in - d, fill_in * (1 - MAX_STOP_PCT / 100))
-            else:
-                stop = fill_in * (1 - sl) if sl else 0.0  # 0 = 손절 없음
+        can_buy = not qty and not stopped and entry[i] is not None and dd_halted_at is None
+        if can_buy and not deferred and buy(entry[i], i):
             # 진입한 봉 안의 손절 (봉 중간 진입이면 위 docstring의 경로 가정)
-            low_after_entry = bar.low if not intrabar or bar.high - bar.open < bar.open - bar.low else bar.close
-            if stop and low_after_entry <= stop:
+            low = bar.low if not intrabar or bar.high - bar.open < bar.open - bar.low else bar.close
+            if stop and low <= stop:
                 sell(stop, bar.ts, "손절")
+        lo, hi = cash + qty * low, max(hi, cash + qty * bar.high)  # low = 진입 뒤 저가 (진입 봉 경로 가정)
+        if drawdown_limit_pct and dd_halted_at is None and lo <= peak * (1 - drawdown_limit_pct / 100):
+            dd_halted_at = bar.ts
+        peak = max(peak, hi)
+        if daily_loss_limit_pct and lo <= base * (1 - daily_loss_limit_pct / 100):
+            day_halt, daily_hits = True, daily_hits + 1
+        if deferred:  # 일일 한도로 미룬 전략 매매를 봉 종가에
+            if qty and exit_[i] is not None:
+                sell(bar.close, bar.ts, "전략 청산 (일일 한도로 지연)")
+            elif can_buy and dd_halted_at is None:
+                buy(bar.close, i)
         curve.append({"t": bar.ts, "equity": cash + qty * bar.close, "hold": initial * bar.close / c[start].open})
     if qty:
         sell(c[-1].close, c[-1].ts, "기간 종료")
@@ -284,6 +315,8 @@ def run(c: list[Candle], entry, exit_, *, start: int = 0, intrabar: bool = False
         "win_rate_pct": wins / len(trades) * 100 if trades else None,
         "trade_count": len(trades),
         "fees_paid": fees,
+        "drawdown_halted_at": dd_halted_at,  # 드로다운 가드가 걸린 봉 (None=안 걸림)
+        "daily_limit_hits": daily_hits,
         "equity_curve": curve,
         "trades": [asdict(t) for t in trades],
     }

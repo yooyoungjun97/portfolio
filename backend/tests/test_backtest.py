@@ -100,6 +100,29 @@ def test_mdd():
     assert r["buy_hold_return_pct"] == pytest.approx(-40)
 
 
+# ---- 엔진: 실거래 가드 ----
+
+def test_drawdown_guard_blocks_later_buys_but_not_exit():
+    cs = [bar(100, 100, 100, 100), bar(100, 100, 80, 85, "d1"), bar(85, 85, 85, 85), bar(85, 85, 85, 85), bar(90, 90, 90, 90)]
+    entry, exit_ = [100, None, None, 85, None], [None, None, 85, None, None]
+    off = run(cs, entry, exit_, fee_rate=0)
+    on = run(cs, entry, exit_, fee_rate=0, drawdown_limit_pct=15)
+    assert off["trade_count"] == 2 and off["drawdown_halted_at"] is None
+    assert on["trade_count"] == 1 and on["trades"][0]["reason"] == "전략 청산"  # 저가 80 = -20% → 재매수 안 함
+    assert on["drawdown_halted_at"] == cs[1].ts
+    assert run(cs, entry, exit_, fee_rate=0, drawdown_limit_pct=25)["trade_count"] == 2  # 한도 밖이면 그대로
+
+
+def test_daily_loss_limit_defers_next_open_trade_to_close():
+    cs = [bar(100, 100, 100, 100), bar(100, 100, 90, 92), bar(92, 95, 92, 94)]
+    exit_ = [None, None, 92]
+    r = run(cs, [100, None, None], exit_, fee_rate=0, daily_loss_limit_pct=5)
+    assert r["daily_limit_hits"] == 1
+    t = r["trades"][0]
+    assert t["reason"] == "전략 청산 (일일 한도로 지연)" and t["exit_price"] == pytest.approx(94)
+    assert run(cs, [100, None, None], exit_, fee_rate=0)["trades"][0]["exit_price"] == pytest.approx(92)
+
+
 # ---- 전략 신호 ----
 
 def test_volatility_breakout_target_and_next_open_exit():
@@ -232,3 +255,10 @@ def test_backtest_api_rejects_bad_input(client, body):
 def test_backtest_api_rejects_bad_market(client):
     body = {"strategy": "ma_cross", "market": "KRW-BTC&x=1", "start": "2025-03-01", "end": "2025-04-30"}
     assert client.post("/api/backtest", json=body).status_code == 422
+
+
+def test_guards_use_low_after_entry_on_intrabar_entry_bar():
+    # 시가가 고가에 가까우면 저가(90)는 진입(110) 전 → 가드가 그 저가로 걸리면 안 된다
+    cs = [bar(100, 100, 100, 100), bar(100, 120, 90, 111)]
+    r = run(cs, [None, 110], [None, None], intrabar=True, daily_loss_limit_pct=5, drawdown_limit_pct=10)
+    assert r["drawdown_halted_at"] is None and r["daily_limit_hits"] == 0
