@@ -41,6 +41,8 @@ class FakeBroker:
         self.tests, self.orders, self.by_id = [], [], {}
         self.fail_test = self.fail_order = None
         self.fill = True  # False면 주문은 생기지만 응답이 끊긴 것처럼 (네트워크 오류)
+        self.reject_market = False  # True면 시장가 주문 거절 (상장 초기 지정가만 허용)
+        self.limit_fills = True  # False면 지정가 FOK가 체결 없이 취소
 
     def get_balances(self):
         return [{"currency": "KRW", "balance": str(self.krw), "locked": "0", "avg_buy_price": "0"},
@@ -58,6 +60,8 @@ class FakeBroker:
         self.tests.append(body)
         if self.fail_test:
             raise self.fail_test
+        if self.reject_market and body["ord_type"] != "limit":
+            raise http_error(400, "market_order_not_allowed", "시장가 주문 불가")
 
     def create_order(self, body):
         if self.fail_order:
@@ -65,8 +69,14 @@ class FakeBroker:
         self.orders.append(body)
         coin = body["market"].split("-")[1].lower()
         price = self.price if coin == "btc" else self.eth_price
-        if body["side"] == "bid":
-            funds = float(body["price"])
+        limit = body["ord_type"] == "limit"
+        if limit:  # 지정가 FOK: 지정가에 전량 체결하거나(limit_fills) 체결 없이 취소
+            assert body["time_in_force"] == "fok"
+            price = float(body["price"])
+        if limit and not self.limit_fills:
+            vol = funds = 0.0
+        elif body["side"] == "bid":
+            funds = float(body["volume"]) * price if limit else float(body["price"])
             assert funds * (1 + FEE) <= self.krw + 1e-6, "잔고 초과 매수"
             vol = funds / price
             self.krw -= funds * (1 + FEE)
@@ -79,7 +89,7 @@ class FakeBroker:
             self.krw += funds * (1 - FEE)
         order_uuid = f"uuid-{len(self.orders)}"
         self.by_id[body["identifier"]] = self.by_id[order_uuid] = {
-            "uuid": order_uuid, "side": body["side"], "state": "done" if body["side"] == "ask" else "cancel",
+            "uuid": order_uuid, "side": body["side"], "state": "done" if body["side"] == "ask" and vol else "cancel",
             "executed_volume": str(vol), "paid_fee": str(funds * FEE),
             "created_at": T0.isoformat(), "trades": [{"price": str(price), "volume": str(vol), "funds": str(funds)}],
         }
@@ -797,15 +807,61 @@ def test_spot_stop_loss_minus_3_pct(conn):
     assert len(b.orders) == 2
 
 
-def test_spot_too_small_is_skipped_and_reported(conn):
-    b = FakeBroker(krw=100_000, eth_price=10.0)  # 5% = 5,000원 < 손절 여유 포함 최소 5,207원
+def test_spot_small_5pct_is_raised_to_min_buy(conn):
+    b = FakeBroker(krw=60_000, eth_price=10.0)  # 5% = 3,000원 < 최소 주문 → 손절가에서도 팔 수 있는 5,207원으로 올림
     s = spot(conn, b)
     s.on_spot_tick(10.0, T0)
-    assert b.orders == [] and b.tests == [] and s.spot_state() == "skipped"
-    assert "매수하지 않고 슬롯 종료" in conn.execute("SELECT message FROM logs ORDER BY id DESC").fetchone()[0]
-    b.krw = 10_000_000
+    assert b.orders[0]["price"] == "5207" and s.spot_state() == "holding"
+    assert json.loads(trades(conn)[-1]["detail"])["raised_to_min"] is True
+    b.eth_price = 9.7  # -3% 손절 때도 5,000원 이상이라 팔 수 있다
+    s.on_spot_tick(9.7, T0)
+    assert b.orders[-1]["side"] == "ask" and s.spot_state() == "closed"
+
+
+def test_spot_min_buy_blocked_when_krw_short(conn):
+    b = FakeBroker(krw=5_000, eth_price=10.0)  # 원화가 최소 매수보다 적음 → 주문 없이 보류 (기한 안에서 재시도)
+    with pytest.raises(live.OrderBlocked, match="원화 부족"):
+        spot(conn, b).on_spot_tick(10.0, T0)
+    assert b.orders == [] and spot(conn, b).spot_state() == "waiting"
+
+
+def test_spot_market_rejected_buys_and_sells_with_limit_fok(conn):
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    b.reject_market = True
+    s = spot(conn, b)
     s.on_spot_tick(10.0, T0)
-    assert b.orders == []
+    buy = b.orders[0]
+    assert {k: buy[k] for k in ("ord_type", "side", "price", "volume", "time_in_force")} == {
+        "ord_type": "limit", "side": "bid", "price": "10", "volume": "5000.00000000", "time_in_force": "fok"}
+    assert s.spot_state() == "holding" and "지정가 FOK" in trades(conn)[-1]["reason"]
+    b.eth_price = 10.5
+    acts = s.on_spot_tick(10.5, T0)
+    sell = b.orders[-1]
+    assert acts[0].startswith("[NOT 단기] 익절") and (sell["side"], sell["ord_type"], sell["price"]) == ("ask", "limit", "10.5")
+    assert s.spot_state() == "closed" and trades(conn)[-1]["realized_pnl"] > 0
+
+
+def test_spot_limit_fok_unfilled_retries_buy_and_stop(conn):
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    b.reject_market, b.limit_fills = True, False
+    s = spot(conn, b)
+    with pytest.raises(live.OrderBlocked, match="미체결"):
+        s.on_spot_tick(10.0, T0)
+    assert s.spot_state() == "waiting" and len(b.orders) == 1  # 슬롯이 끝나지 않고 다시 시도
+    b.limit_fills = True
+    s.on_spot_tick(10.0, T0 + timedelta(seconds=10))
+    assert s.spot_state() == "holding" and len(b.orders) == 2
+    b.limit_fills, b.eth_price = False, 9.7
+    with pytest.raises(live.OrderFailed, match="미체결"):
+        s.on_spot_tick(9.7, T0)
+    assert s.spot_state() == "holding"  # 손절 미체결 → 포지션 유지, 다음 시도
+    b.limit_fills = True
+    s.on_spot_tick(9.7, T0)
+    assert s.spot_state() == "closed" and b.orders[-1]["price"] == "9.7"
+
+
+def test_fmt_price_has_no_exponent():
+    assert live.fmt_price(10.0) == "10" and live.fmt_price(0.00012) == "0.00012" and live.fmt_price(1234.5) == "1234.5"
 
 
 def test_spot_respects_kill_disabled_and_daily_halt(conn):
@@ -923,3 +979,14 @@ def test_spot_listed_long_ago_is_not_bought_late(conn):
     s = spot(conn, b)
     acts = s.on_spot_tick(10.0, T0)
     assert b.orders == [] and s.spot_state() == "expired" and "늦게 사지 않고" in acts[-1]
+
+
+def test_spot_limit_buy_with_unknown_result_is_not_rebought(conn):
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    b.reject_market, b.limit_fills, b.fill = True, False, False  # 지정가 접수 응답이 끊김 → 결과 모름
+    s = spot(conn, b)
+    with pytest.raises(httpx.ReadTimeout):
+        s.on_spot_tick(10.0, T0)
+    assert db.get_setting(conn, live.key(live.SPOT_KEY, NOT)) == "bought"  # 접수 확인 전엔 'limit'(재시도 허용)을 안 남김
+    conn.execute("DELETE FROM settings WHERE key=?", (pending_key(NOT),))  # 결과를 끝내 못 찾은 경우
+    assert s.spot_state() == "unfilled"
