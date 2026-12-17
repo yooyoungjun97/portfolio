@@ -351,21 +351,6 @@ async def live_status():
                         "unrealized_pnl": tm.unrealized(price) if price else None,
                     } if pos else None,
                 })
-            sm, sv = live.SPOT_MARKET, engine.markets[live.SPOT_MARKET]
-            st = live.Trader(conn, market=sm)
-            spot_pos, spot_price = st.position(), sv["last_price"]
-            spot = {
-                "market": sm, "state": st.spot_state(), "last_price": spot_price, "last_tick_at": sv["last_tick_at"],
-                "note": sv["note"], "error": sv["error"], "pending_order": st.pending(),
-                "rules": {"pct_of_equity": live.SPOT_PCT, "take_profit_pct": live.SPOT_TAKE_PCT,
-                          "stop_loss_pct": live.SPOT_STOP_PCT},
-                "position": dict(spot_pos) | {
-                    "current_price": spot_price,
-                    "take_profit_price": spot_pos["avg_buy_price"] * (1 + live.SPOT_TAKE_PCT / 100),
-                    "stop_price": spot_pos["avg_buy_price"] * (1 - live.SPOT_STOP_PCT / 100),
-                    "unrealized_pnl": st.unrealized(spot_price) if spot_price else None,
-                } if spot_pos else None,
-            }
             orders = conn.execute("SELECT * FROM trades WHERE is_paper=0 ORDER BY executed_at DESC, id DESC LIMIT 20")
             logs = conn.execute("SELECT created_at, level, message FROM logs WHERE message LIKE '[실거래]%' "
                                 "ORDER BY id DESC LIMIT 15")
@@ -380,7 +365,6 @@ async def live_status():
                 "reconnects": engine.status["reconnects"],
                 "error": engine.status["error"] or engine.status["ws_error"],
                 "markets": markets,
-                "spot": spot,
                 "rules": {"markets": list(live.MARKETS), "unit": live.UNIT, "ma": live.MA_PARAMS},
                 "config": asdict(t.cfg),
                 "orders": [dict(r) | {"detail": json.loads(r["detail"]) if r["detail"] else None} for r in orders],
@@ -432,7 +416,7 @@ async def live_kill():
 
     def record_inflight():  # 멈추기 직전 보낸 주문이 있었다면 결과만 기록 (주문 아님)
         with closing(db.connect()) as conn:
-            for m in live.ALL_MARKETS:  # 한 종목 조회 실패가 다른 종목 기록을 막지 않게
+            for m in live.MARKETS:  # 한 종목 조회 실패가 다른 종목 기록을 막지 않게
                 try:
                     live.Trader(conn, market=m).reconcile()
                 except (httpx.HTTPError, RuntimeError) as e:

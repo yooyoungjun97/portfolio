@@ -18,18 +18,6 @@
   확인될 때까지 그 종목은 새 주문을, 다른 종목은 새 매수를 내지 않는다 (원화 잔고·계좌 자산이 확정되지 않음)
   (3) 주문마다 새 identifier를 붙여 재시작 후 identifier로 결과를 찾는다. (1)(2)는 종목별 설정 키에 저장한다.
 - 출금·주문 취소 API는 없다.
-
-NOT 단기 슬롯 (운영자 승인 2026-12-17, split4와 별개):
-- KRW-NOT이 업비트에서 실제 거래가 시작되면(엔진이 확인) 계좌 자산의 5%로 한 번 시장가 매수. 거래 시작 전엔 주문 없음.
-- 매수 체결가 대비 +5% 익절, -3% 손절 (실시간). 어느 쪽이든 체결되면 슬롯 종료, 재매수 없음.
-- 거래 시작을 처음 확인한 뒤 1시간 안에 매수 주문을 못 내면(한도·원화 부족 등) 나중에 사지 않고 '만료'로 종료.
-- 5% 금액이 손절 때도 팔 수 있는 최소 매수(약 5,207원 = 최소 주문 5,000원 ÷ 0.97 + 1%)보다 작으면 그 금액으로 올려서 산다
-  (운영자 승인 2026-12-17. 정확히 5,000원이면 -3% 손절가에서 최소 주문 미만이라 팔 수 없다).
-- 상장 초기 시장가 주문 제한 대응: 시장가 매수·매도가 거절(4xx, 주문 생성 안 됨)되면 현재가 지정가 FOK로 다시 낸다.
-  FOK = 전량 즉시 체결 아니면 업비트가 취소 → 걸린 주문이 다른 종목 주문을 막지 않고(취소 API 없음),
-  일부 체결로 5,000원 미만 잔량(팔 수 없음)이 생기지 않는다.
-  지정가 매수가 미체결로 끝나면 대기로 돌아가 매수 기한(1시간) 안에서 다시 시도, 매도 미체결은 다음 틱에 다시 시도.
-- 킬 스위치·활성화·미확인 주문·일일 손실 한도·드로다운 가드를 split4와 공유하고, 이 포지션도 계좌 손익·자산에 들어간다.
 """
 
 import json
@@ -51,10 +39,6 @@ from coin_backend.pnl import FEE_RATE, realized_pnl
 
 KST = ZoneInfo("Asia/Seoul")
 MARKETS = ("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP")  # 종목마다 계좌 자산의 1/len(MARKETS) 슬롯
-SPOT_MARKET = "KRW-NOT"  # 단기 슬롯 (위 docstring)
-ALL_MARKETS = MARKETS + (SPOT_MARKET,)  # 포지션·미확인 주문·계좌 손익은 전 슬롯 기준
-SPOT_PCT, SPOT_TAKE_PCT, SPOT_STOP_PCT = 5.0, 5.0, 3.0
-SPOT_BUY_WINDOW = timedelta(hours=1)  # 거래 시작 확인 후 이 안에 못 사면(한도·원화 부족·엔진 꺼짐) 사지 않고 종료
 UNIT = "day"
 MA_PARAMS = {"short": 5, "long": 20}
 ALL_IN_RATIO = 0.999  # 매수는 사용 가능 원화의 99.9%까지 (수수료 0.05% 여유)
@@ -69,10 +53,6 @@ PENDING_KEY = "live_pending_order"  # 결과 확인 전 주문 {"identifier", "s
 # 계좌 전체 키
 HALT_KEY = "live_halted_date"  # 일일 손실 한도에 닿은 KST 날짜
 DAY_BASE_KEY = "live_day_base"  # {"date", "unrealized": {종목: 값}, "capital"} — 그날 기준값
-SPOT_KEY = "live_spot_slot"  # key(SPOT_KEY, 종목): ""=대기, "bought"=시장가 매수 주문 보냄(재매수 없음),
-# "limit"=지정가 FOK 매수 접수됨(미체결이면 대기로), "skipped"=금액 미달(옛 기록), "expired"
-SPOT_OPEN_KEY = "live_spot_opened_at"  # key(…, 종목): 거래 시작을 처음 확인한 시각 (매수 기한 기준)
-SPOT_DONE = ("closed", "skipped", "expired", "unfilled")  # 끝난 슬롯 상태
 DRAWDOWN_KEY = "live_drawdown"  # {"peak", "equity", "at", "halted"} — 계좌 고점 대비 낙폭 킬스위치. ""=고점 새로 잡음
 CONFIRM_PHRASE = "실거래 시작"
 STOP_LOSS_PREFIX = "손절"
@@ -183,11 +163,6 @@ def buy_amount(cfg: Config, krw_available: float, equity: float, weight: float =
     return max(0, floor(min(slot_budget(cfg, equity) * min(max(weight, 0.0), 1.0), krw_available * ALL_IN_RATIO)))
 
 
-def fmt_price(p: float) -> str:
-    """지정가 문자열. 현재가는 실제 체결가라 호가 단위에 맞는다 (지수 표기 없이)."""
-    return format(Decimal(str(p)).normalize(), "f")
-
-
 def fmt_volume(v: float) -> str:
     """수량을 소수 8자리로 내림 (잔고보다 많이 팔지 않게)."""
     return str(Decimal(str(v)).quantize(Decimal("0.00000001"), rounding=ROUND_DOWN))
@@ -199,7 +174,7 @@ class Trader:
     킬 스위치·활성화·일일 손실 한도는 계좌 전체 공통이다."""
 
     def __init__(self, conn: sqlite3.Connection, broker=upbit, sleep=clock.sleep, market: str = MARKETS[0]):
-        if market not in ALL_MARKETS:
+        if market not in MARKETS:
             raise ValueError(f"지원하지 않는 종목: {market}")
         self.conn, self.broker, self.sleep, self.market = conn, broker, sleep, market
         self.coin = market.split("-")[1]
@@ -225,10 +200,6 @@ class Trader:
         한도에 닿으면 halted — 고점 재설정(대시보드) 전까지 신규 매수 금지. 고점·상태가 바뀔 때만 기록한다."""
         if not self.cfg.drawdown_guard:
             return None
-        with ORDER_LOCK:  # split4·NOT 두 스레드가 읽고-쓰기를 겹쳐 halted를 덮어쓰지 않게
-            return self._update_drawdown(prices, now)
-
-    def _update_drawdown(self, prices: dict[str, float], now: datetime) -> dict | None:
         st = self.drawdown()
         if self.any_pending():  # 체결됐지만 기록 전인 주문이 있으면 원화·포지션이 어긋나 자산을 잘못 잰다
             return st
@@ -273,7 +244,7 @@ class Trader:
         return json.loads(raw) if raw else None
 
     def any_pending(self) -> bool:
-        return any(self.pending(m) for m in ALL_MARKETS)
+        return any(self.pending(m) for m in MARKETS)
 
     def _set_pending(self, value: dict | None) -> None:
         db.set_setting(self.conn, key(PENDING_KEY, self.market), json.dumps(value) if value else "")
@@ -282,7 +253,7 @@ class Trader:
         return self.conn.execute("SELECT * FROM positions WHERE market=?", (market or self.market,)).fetchone()
 
     def positions(self) -> dict[str, sqlite3.Row]:
-        return {m: p for m in ALL_MARKETS if (p := self.position(m))}
+        return {m: p for m in MARKETS if (p := self.position(m))}
 
     def balances(self) -> tuple[float, float, float]:
         """(사용 가능 원화, 사용 가능 이 종목 코인, 주문 대기 포함 원화)."""
@@ -389,13 +360,13 @@ class Trader:
         self._send(body, reason, now, mark, meta | {"amount": amount, "equity": round(equity)})
 
     def sell(self, price: float, now: datetime, reason: str, mark: tuple[str, str] | None = None,
-             meta: dict | None = None, limit_fallback: bool = False) -> dict | None:
+             meta: dict | None = None) -> dict | None:
         with ORDER_LOCK:
-            self._sell(price, now, reason, mark, meta, limit_fallback)
+            self._sell(price, now, reason, mark, meta)
         return self._await_fill(now)
 
     def _sell(self, price: float, now: datetime, reason: str, mark: tuple[str, str] | None,
-              meta: dict | None = None, limit_fallback: bool = False) -> None:
+              meta: dict | None = None) -> None:
         self._guard()
         pos = self.position()
         if not pos:
@@ -407,25 +378,7 @@ class Trader:
             self.drop_dust({self.market: price})  # 팔 수 없는 잔량이 이 종목 슬롯을 영원히 막지 않게
             raise OrderBlocked(f"매도 금액 {float(volume) * price:,.0f}원 < 최소 주문 {MIN_ORDER_KRW:,}원 — 매도 불가")
         body = {"market": self.market, "side": "ask", "ord_type": "market", "volume": volume}
-        if limit_fallback:
-            self._send_or_limit(body, price, reason, now, mark, mark, meta)
-        else:
-            self._send(body, reason, now, mark, meta)
-
-    def _send_or_limit(self, body: dict, price: float, reason: str, now: datetime, mark: tuple[str, str] | None,
-                       limit_mark: tuple[str, str] | None, meta: dict | None) -> None:
-        """시장가로 내고, 거절(OrderFailed = 주문 생성 안 됨)되면 현재가 지정가 FOK로 한 번 더 낸다 (상장 초기 시장가 제한).
-        limit_mark는 접수(2xx) 뒤에만 남긴다: 결과 모르는 주문은 mark 그대로(재매수 없음)."""
-        try:
-            return self._send(body, reason, now, mark, meta)
-        except OrderFailed as e:
-            first = e
-        limit = {"market": self.market, "side": body["side"], "ord_type": "limit", "price": fmt_price(price),
-                 "volume": body.get("volume") or fmt_volume(float(body["price"]) / price), "time_in_force": "fok"}
-        self._log("warning", f"시장가 주문 거절({first}) — 현재가 {limit['price']}원 지정가(FOK)로 다시 주문")
-        self._send(limit, f"{reason} [지정가 FOK {limit['price']}원]", now, mark,
-                   (meta or {}) | {"order_type": "limit_fok", "market_rejected": str(first)})
-        self._mark(limit_mark)
+        self._send(body, reason, now, mark, meta)
 
     def _send(self, body: dict, reason: str, now: datetime, mark: tuple[str, str] | None,
               meta: dict | None = None) -> None:
@@ -519,8 +472,6 @@ class Trader:
         if order["side"] == "bid" and "atr_dist" in detail and detail["atr_dist"] < price:
             # ATR 손절가는 체결가 기준으로 진입 때 고정. -20%보다 멀지 않게 (고정 손절 상한과 같음)
             detail["stop_price"] = max(price - detail["atr_dist"], price * (1 - MAX_STOP_PCT / 100))
-        elif order["side"] == "bid" and self.market == SPOT_MARKET:
-            detail |= {"stop_price": price * (1 - SPOT_STOP_PCT / 100), "take_profit_price": price * (1 + SPOT_TAKE_PCT / 100)}
         elif order["side"] == "bid":
             detail["stop_price"] = price * (1 - self.cfg.stop_loss_pct / 100) if self.cfg.stop_loss_pct else None
         if order["side"] == "bid":
@@ -609,7 +560,15 @@ class Trader:
                     done.append(f"손절 보류: {e}")
             pos = self.position()
 
-        done += self.check_daily_limit(prices, now)
+        if not self.halted(now) and (pnl := self.today_pnl(prices, now)) is not None:
+            capital = self.day_base(prices, now)["capital"]
+            lim = self.cfg.daily_loss_limit_pct
+            if lim and capital > 0 and pnl <= -capital * lim / 100:
+                db.set_setting(self.conn, HALT_KEY, kst_date(now))
+                msg = (f"일일 손실 한도 -{lim:g}% 도달 (계좌 전체 오늘 {pnl:,.0f}원 / 운용 자금 {capital:,.0f}원) "
+                       "— 오늘 전 종목 매매 중단, 보유분은 손절만 적용")
+                self._log("warning", msg)
+                done.append(msg)
         if self.halted(now) or self.pending() or not strategy_ok:
             return done
 
@@ -630,124 +589,6 @@ class Trader:
             self.buy(now, reason, mark=(BUY_BAR_KEY, bar_ts), meta=meta, prices=prices)
             done.append(reason)
         return done
-
-    def check_daily_limit(self, prices: dict[str, float], now: datetime) -> list[str]:
-        """계좌 전체 오늘 손익이 한도에 닿으면 오늘 날짜로 중단을 기록한다."""
-        if self.halted(now) or (pnl := self.today_pnl(prices, now)) is None:
-            return []
-        capital = self.day_base(prices, now)["capital"]
-        lim = self.cfg.daily_loss_limit_pct
-        if not (lim and capital > 0 and pnl <= -capital * lim / 100):
-            return []
-        db.set_setting(self.conn, HALT_KEY, kst_date(now))
-        msg = (f"일일 손실 한도 -{lim:g}% 도달 (계좌 전체 오늘 {pnl:,.0f}원 / 운용 자금 {capital:,.0f}원) "
-               "— 오늘 전 종목 매매 중단, 보유분은 손절만 적용")
-        self._log("warning", msg)
-        return [msg]
-
-    # ---- NOT 단기 슬롯 (self.market == SPOT_MARKET) ----
-
-    def spot_state(self) -> str:
-        """waiting(상장·매수 대기) | ordering(주문 결과 확인 중) | holding | closed(매도 끝, 재매수 없음)
-        | unfilled(매수 주문을 냈지만 체결 기록 없음, 재매수 없음) | skipped(금액 미달) | expired(매수 기한 지남)."""
-        mark = db.get_setting(self.conn, key(SPOT_KEY, self.market))
-        if mark in ("skipped", "expired"):
-            return mark
-        if self.pending():
-            return "ordering"
-        if self.position():
-            return "holding"
-        if mark not in ("bought", "limit"):
-            return "waiting"
-        bought = self.conn.execute("SELECT 1 FROM trades WHERE is_paper=0 AND market=? AND side='buy'",
-                                   (self.market,)).fetchone()
-        return "closed" if bought else "unfilled" if mark == "bought" else "waiting"  # FOK 미체결 → 다시 시도
-
-    def on_spot_tick(self, price: float, now: datetime, prices: dict[str, float] | None = None,
-                     order_ok: bool = True) -> list[str]:
-        """KRW-NOT 시세 한 번 처리 (엔진은 실제 거래가 시작된 뒤에만 부른다).
-        순서: 킬·비활성 → 미확인 주문 → 익절·손절 → 일일 손실 한도 → (대기 상태면) 1회 매수."""
-        prices = (prices or {}) | {self.market: price}
-        if self.killed() or not self.enabled():
-            return []
-        if self.pending():
-            self.reconcile(now)
-            if self.pending():
-                return ["이전 주문 결과 확인 대기"]
-        done: list[str] = []
-        label = None
-        if pos := self.position():
-            avg = pos["avg_buy_price"]
-            take, stop = avg * (1 + SPOT_TAKE_PCT / 100), avg * (1 - SPOT_STOP_PCT / 100)
-            label = (f"익절 +{SPOT_TAKE_PCT:g}%" if price >= take else
-                     f"{STOP_LOSS_PREFIX} -{SPOT_STOP_PCT:g}%" if price <= stop else None)
-            if label and order_ok:
-                reason = (f"[NOT 단기] {label} 도달 {self.market} (매수가 {avg:,.2f}원 → 현재가 {price:,.2f}원) "
-                          "— 전량 시장가 매도, 슬롯 종료")
-                try:  # 익절·손절은 일일 한도·드로다운 중에도 낸다 (위험을 줄이는 주문)
-                    self.sell(price, now, reason, meta={"slot": "NOT 단기", "trigger_price": price,
-                                                        "take_profit_price": take, "stop_price": stop},
-                              limit_fallback=True)
-                    done.append(reason)
-                except OrderBlocked as e:
-                    done.append(f"NOT 매도 보류: {e}")
-        done += self.check_daily_limit(prices, now)
-        if label and order_ok and self.position() and not self.pending():  # 지정가 FOK 미체결 → 엔진이 3초 뒤 다시
-            raise OrderFailed(f"NOT {label} 지정가 미체결 — 다시 시도")
-        if self.spot_state() != "waiting":
-            return done
-        opened = db.get_setting(self.conn, key(SPOT_OPEN_KEY, self.market)) or self._first_open(now)
-        if now - datetime.fromisoformat(opened) > SPOT_BUY_WINDOW:
-            db.set_setting(self.conn, key(SPOT_KEY, self.market), "expired")
-            msg = (f"[NOT 단기] 거래 시작 확인({opened}) 후 {SPOT_BUY_WINDOW} 안에 매수하지 못함 "
-                   "(한도·원화 부족·엔진 꺼짐 등) — 늦게 사지 않고 슬롯 종료")
-            self._log("warning", msg)
-            return done + [msg]
-        if self.halted(now) or not order_ok:
-            return done
-        reason = (f"[NOT 단기] {self.market} 거래 시작 확인 — 계좌 자산의 {SPOT_PCT:g}% 시장가 매수 "
-                  f"(익절 +{SPOT_TAKE_PCT:g}%, 손절 -{SPOT_STOP_PCT:g}%, 1회)")
-        with ORDER_LOCK:
-            self._spot_buy(now, reason, prices)
-        self._await_fill(now)
-        if self.spot_state() == "waiting":  # 지정가 FOK가 체결 없이 끝남 — 기한 안에서 잠시 뒤 다시
-            raise OrderBlocked("NOT 지정가 매수 미체결 — 잠시 뒤 다시 시도")
-        return done + [reason]
-
-    def _first_open(self, now: datetime) -> str:
-        """거래 시작 시각을 처음 한 번 기록. 엔진이 꺼져 있어 늦게 확인했더라도, 기한보다 오래전 체결(1분봉)이 있으면
-        그 시각으로 남긴다 → 바로 기한 지남 처리 (며칠 뒤 늦게 사지 않게)."""
-        to = (now - SPOT_BUY_WINDOW).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        old = self.broker.get_candles(self.market, "1", 1, to)
-        opened = (datetime.fromisoformat(old[0]["candle_date_time_utc"]).replace(tzinfo=UTC) if old else now).isoformat()
-        db.set_setting(self.conn, key(SPOT_OPEN_KEY, self.market), opened)
-        return opened
-
-    def _spot_buy(self, now: datetime, reason: str, prices: dict[str, float]) -> None:
-        self._guard()
-        if self.spot_state() != "waiting":
-            raise OrderBlocked(f"{self.market} 단기 슬롯 이미 사용 — 재매수 없음")
-        if self.any_pending():
-            raise OrderBlocked("다른 종목의 주문 결과 확인 대기 — NOT 매수 보류")
-        held = self.positions()
-        if missing := [m for m in held if not prices.get(m)]:
-            raise OrderBlocked(f"{', '.join(missing)} 시세 확인 전 — 계좌 자산을 몰라 NOT 매수 보류")
-        if (dd := self.update_drawdown(prices, now)) and dd["halted"]:
-            raise OrderBlocked(f"드로다운 한도 -{self.cfg.drawdown_limit_pct:g}% 도달 — NOT 신규 매수 중단")
-        krw, _, krw_total = self.balances()  # 주문 직전 잔고 재확인
-        equity = krw_total + sum(p["quantity"] * prices[m] for m, p in held.items())
-        low = ceil(MIN_ORDER_KRW / (1 - SPOT_STOP_PCT / 100) * 1.01)  # 손절가에서도 5,000원 이상으로 팔 수 있게
-        target = max(equity * SPOT_PCT / 100, low)  # 5%가 최소 매수보다 작으면 최소 매수로 올림
-        amount = floor(min(target, krw * ALL_IN_RATIO))
-        if amount < low:  # 자산은 충분하지만 원화가 다른 슬롯에 묶임 — 다음 시도에
-            raise OrderBlocked(f"NOT 매수 가능 원화 {amount:,}원 < 최소 매수 {low:,}원 — 원화 부족, 보류")
-        if amount > target or amount > krw * ALL_IN_RATIO:  # 마지막 방어선
-            raise OrderBlocked(f"NOT 매수 금액 {amount:,}원이 상한을 넘음")
-        body = {"market": self.market, "side": "bid", "ord_type": "price", "price": str(amount)}
-        self._send_or_limit(body, prices[self.market], reason, now, (SPOT_KEY, "bought"), (SPOT_KEY, "limit"),
-                            {"slot": "NOT 단기", "equity": round(equity), "amount": amount, "pct_of_equity": SPOT_PCT,
-                             "raised_to_min": amount > equity * SPOT_PCT / 100, "take_profit_pct": SPOT_TAKE_PCT,
-                             "stop_loss_pct": SPOT_STOP_PCT, "signal_price": prices[self.market]})
 
     def _log(self, level: str, msg: str) -> None:
         db.add_log(self.conn, level, f"[실거래] {msg}")

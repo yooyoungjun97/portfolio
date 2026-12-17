@@ -26,7 +26,6 @@ CANDLE_RETRY = timedelta(seconds=10)
 ORDER_RETRY = timedelta(seconds=10)  # 전략 주문 실패·차단 후 다음 시도까지
 STOP_RETRY = timedelta(seconds=3)  # 손절 주문 실패 후 재시도 (손절은 전략 대기와 따로)
 SYNC_EVERY = timedelta(seconds=60)  # 봇 포지션을 실제 잔고와 맞추는 주기 (직접 매도 대비)
-LISTING_POLL_SEC = 30  # NOT 거래 시작 확인 주기 (거래 시작 전엔 시세 구독·주문 없음)
 CRASH_RETRY_SEC = 5  # 예기치 못한 오류 후 루프 재시작 (손절 감시가 멈춰 있지 않게)
 STEP = candles.UNITS[live.UNIT][1]
 WARMUP = max(live.MA_PARAMS["long"], TREND_MA) + 7  # MA200 추세 필터까지 계산할 수 있게
@@ -74,11 +73,8 @@ class Engine:
         self.task: asyncio.Task | None = None
         self.status = self._fresh_status()
         # 종목별 화면 상태: last_price, last_tick_at, signal {"bar","entry","exit"}, note, error
-        self.markets: dict[str, dict] = {m: self._fresh_market() for m in live.ALL_MARKETS}
+        self.markets: dict[str, dict] = {m: self._fresh_market() for m in live.MARKETS}
         self.last_events: list[str] = []
-        self.prices: dict[str, float] = {}  # 전 슬롯 공유 최근 시세 (계좌 자산·손익 계산용)
-        self.spot_task: asyncio.Task | None = None
-        self.spot_status = self._fresh_status()
 
     @staticmethod
     def _fresh_status() -> dict:
@@ -90,7 +86,7 @@ class Engine:
 
     @property
     def running(self) -> bool:
-        return any(t is not None and not t.done() for t in (self.task, self.spot_task))
+        return self.task is not None and not self.task.done()
 
     async def start(self) -> None:
         """실거래 활성화 상태에서만 시작한다. 시작 전에 미확인 주문·포지션을 업비트와 맞춘다."""
@@ -104,7 +100,7 @@ class Engine:
                     raise EngineError("실거래가 활성화되지 않았습니다")
                 if not upbit.has_keys():
                     raise EngineError("업비트 API 키가 없습니다 (.env)")
-                for m in live.ALL_MARKETS:
+                for m in live.MARKETS:
                     tm = live.Trader(conn, self.broker, market=m)
                     tm.reconcile()
                     tm.sync_position()
@@ -116,16 +112,8 @@ class Engine:
             raise EngineError(f"업비트 조회 실패: {upbit.error_message(e)}") from e
         self.status = self._fresh_status()
         self.task = asyncio.create_task(self._run())
-        self.spot_task = asyncio.create_task(self._run_spot())  # 별도 연결: NOT 쪽 문제가 split4 손절 감시를 막지 않게
 
     async def stop(self) -> None:
-        if self.spot_task:
-            self.spot_task.cancel()
-            try:
-                await self.spot_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self.spot_task = None
         if self.task:
             self.task.cancel()
             try:
@@ -148,7 +136,7 @@ class Engine:
         # 종목별 루프 상태: 봉·캔들 캐시·재시도 시각이 서로 섞이지 않게 (한 종목 실패가 다른 종목을 막지 않는다)
         loop = {m: {"bar": None, "completed": None, "next_candle": never, "next_order": never, "next_stop": never,
                     "next_sync": never, "last": 0.0, "ind": None} for m in live.MARKETS}
-        prices = self.prices
+        prices: dict[str, float] = {}
         try:
             async for market, price in self.feed(live.MARKETS, self.status):
                 st, view = loop.get(market), self.markets.get(market)
@@ -203,64 +191,6 @@ class Engine:
                 log.exception("엔진 오류 기록 실패")
         finally:
             self.status["connected"] = False
-
-    async def _run_spot(self) -> None:
-        """KRW-NOT 슬롯: 실제 거래가 시작될 때까지 주기적으로 확인만 하고, 시작되면 그 종목만 따로 구독한다.
-        슬롯이 끝나면(익절·손절 체결, 금액 미달) 태스크도 끝난다."""
-        m, view = live.SPOT_MARKET, self.markets[live.SPOT_MARKET]
-        never = datetime.min.replace(tzinfo=UTC)
-        while True:
-            try:
-                state = await asyncio.to_thread(self._spot_state)
-                view["state"] = state
-                if state in live.SPOT_DONE:
-                    view["note"] = "슬롯 종료 — 재매수 없음"
-                    return
-                if state == "waiting" and not await asyncio.to_thread(self.broker.tradable, m):
-                    view["note"] = f"{m} 거래 시작 대기 중 ({LISTING_POLL_SEC}초마다 확인) — 시작 전 주문 없음"
-                    await asyncio.sleep(LISTING_POLL_SEC)
-                    continue
-                last, next_order, next_sync = 0.0, never, never
-                async for market, price in self.feed((m,), self.spot_status):
-                    if market != m or clock.monotonic() - last < TICK_INTERVAL:
-                        continue
-                    last, now = clock.monotonic(), datetime.now(UTC)
-                    self.prices[m] = price
-                    view["last_price"], view["last_tick_at"] = price, now.isoformat()
-                    sync = now >= next_sync
-                    if sync:
-                        next_sync = now + SYNC_EVERY
-                    try:
-                        events, state = await asyncio.to_thread(self._spot_tick, price, now, now >= next_order, sync,
-                                                                dict(self.prices))
-                        view["state"], view["note"], view["error"] = state, events[0] if events else view["note"], None
-                        self.last_events = (events + self.last_events)[:10] if events else self.last_events
-                    except live.OrderBlocked as e:
-                        view["note"], next_order = str(e), now + ORDER_RETRY
-                    except (live.OrderFailed, httpx.HTTPError) as e:
-                        view["error"] = f"NOT 주문 처리 실패, 잠시 뒤 재시도: {upbit.error_message(e)}"
-                        # 보유 중(익절·손절)이면 빨리, 매수 실패(상장 직후 주문 제한 등)는 천천히 재시도
-                        next_order = now + (STOP_RETRY if view.get("state") == "holding" else ORDER_RETRY)
-                    if view.get("state") in live.SPOT_DONE:
-                        return
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:  # 상장 확인·시세 연결 실패 등 — 다시 시도 (보유 중이면 손절 감시가 멈추면 안 된다)
-                log.exception("NOT 슬롯 오류")
-                view["error"] = f"NOT 슬롯 오류, {CRASH_RETRY_SEC}초 후 재시도: {e}"
-            await asyncio.sleep(CRASH_RETRY_SEC)
-
-    def _spot_state(self) -> str:
-        with closing(db.connect()) as conn:
-            return live.Trader(conn, self.broker, market=live.SPOT_MARKET).spot_state()
-
-    def _spot_tick(self, price: float, now: datetime, order_ok: bool, sync: bool,
-                   prices: dict[str, float]) -> tuple[list[str], str]:
-        with closing(db.connect()) as conn:
-            t = live.Trader(conn, self.broker, market=live.SPOT_MARKET)
-            if sync and t.position() and t.enabled() and not t.killed():
-                t.sync_position()
-            return t.on_spot_tick(price, now, prices, order_ok), t.spot_state()
 
     def _tick(self, market: str, price: float, now: datetime, entry: bool, exit_: bool, bar_ts: str,
               stop_ok: bool, strategy_ok: bool, sync: bool, prices: dict[str, float],
