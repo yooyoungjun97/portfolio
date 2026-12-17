@@ -17,3 +17,9 @@ backend/data/
 # 도구 상태
 .omc/
 .DS_Store
+
+# 로그·개인 파일
+*.log
+logs/
+.claude/
+CLAUDE.md

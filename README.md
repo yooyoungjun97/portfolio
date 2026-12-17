@@ -42,6 +42,13 @@ npm run dev
 - `POST /api/live/enable` `{"confirm": "실거래 시작"}` · `POST /api/live/disable` · `POST /api/live/kill` · `POST /api/live/kill/release` `{"confirm": "정지 해제"}`
 - `PUT /api/live/config` (꺼져 있을 때만) — `{"budget_mode": "all" | "fixed", "trade_budget_krw": 50000, "stop_loss_pct": 3, "daily_loss_limit_pct": 5}` + 개선 옵션 (아래 '개선 옵션')
 - `POST /api/live/drawdown/reset` `{"confirm": "고점 재설정"}` — 드로다운 킬스위치 해제 (현재 자산을 새 고점으로)
+- `GET /api/strategies` — 전략 목록과 파라미터 범위
+- `POST /api/backtest` — 백테스트. 예:
+  ```json
+  {"strategy": "ma_cross", "market": "KRW-BTC", "unit": "day", "start": "2025-12-15", "end": "2026-12-14",
+   "split_date": "2026-06-15", "params": {"short": 5, "long": 20}, "stop_loss_pct": 3, "slippage_pct": 0.05}
+  ```
+  `split_date`를 주면 학습 `[start, split)`·검증 `[split, end]` 구간을 따로 계산해 `train`·`test`로 돌려준다.
 - CSRF 차단: 브라우저 POST/PUT은 Origin이 허용 목록(`ALLOWED_ORIGINS`, 기본 `http://localhost:5173,http://127.0.0.1:5173`)과 정확히 같아야 하고, `/api/live/*` 쓰기는 `x-coinbot: 1` 헤더가 필수다 (curl로 부를 때도 붙인다). 프론트를 다른 포트로 띄우면 `ALLOWED_ORIGINS`를 바꾼다.
 
 ## 실거래 엔진 (`backend/src/coin_backend/live.py`, `engine.py`)
@@ -87,13 +94,6 @@ npm run dev
 - 재시작 복원: 실거래가 켜져 있었고 킬 스위치가 꺼져 있으면 서버 시작 시 엔진 자동 재개 (시작 전 종목마다 미확인 주문 확인·포지션 동기화). 단일 종목 시절 설정 키는 시작 시 KRW-BTC 키로 옮긴다.
 - 실거래 끄기(정상 정지)는 보유분을 그대로 두며, **꺼져 있는 동안은 손절 감시도 없다.** 서버가 꺼져 있을 때도 마찬가지다.
 - 테스트는 가짜 브로커만 쓰고, `tests/conftest.py`가 업비트 POST·인증 호출 자체를 막는다.
-- `GET /api/strategies` — 전략 목록과 파라미터 범위
-- `POST /api/backtest` — 백테스트. 예:
-  ```json
-  {"strategy": "ma_cross", "market": "KRW-BTC", "unit": "day", "start": "2025-12-15", "end": "2026-12-14",
-   "split_date": "2026-06-15", "params": {"short": 5, "long": 20}, "stop_loss_pct": 3, "slippage_pct": 0.05}
-  ```
-  `split_date`를 주면 학습 `[start, split)`·검증 `[split, end]` 구간을 따로 계산해 `train`·`test`로 돌려준다.
 
 ## 백테스트 (`backend/src/coin_backend/backtest.py`, `candles.py`)
 
@@ -102,6 +102,17 @@ npm run dev
 - 체결: 지표 신호는 전 봉 종가로 판단해 다음 봉 시가 체결(미래 데이터 미사용). 변동성 돌파는 목표가 체결 후 다음 봉 시가 매도. 수수료 매수·매도 각 0.05%, 슬리피지는 불리한 방향.
 - 손절: 매수 체결가 대비 손절%에 닿으면 그 가격(갭 하락이면 시가)에 매도. 봉 안 순서를 모르는 경우는 시가가 고가·저가 중 가까운 쪽을 먼저 지난다고 가정.
 - 지표: 총 수익률, 단순 보유 수익률(비교용), MDD(봉 종가 기준), 승률, 거래 수, 수수료 합계, 자산 곡선.
+
+### 검증 방식 (`backend/scripts/`)
+
+과거 데이터에만 맞춘 파라미터(과최적화)를 고르지 않기 위해, 한 구간의 최고 수익률이 아니라 **여러 구간에서 고르게 버티는지**로 판단한다. 스크립트는 업비트 공개 캔들만 쓰고 주문을 내지 않는다.
+
+- **실거래 가드 반영**: `run_period(..., daily_loss_limit_pct=, drawdown_limit_pct=)`로 실거래와 같은 일일 손실 한도(봉 안에서 한도에 닿으면 다음 봉 전략 매매를 그 봉 종가로 미룸)와 드로다운 가드(고점 대비 한도에 닿으면 이후 신규 매수 중단, 손절·청산은 계속)를 백테스트에 넣는다. 봉 안 경로를 모르므로 저가로 한도 도달을 판정한다.
+- **구간 분할**: 3년 전체 + 1년씩 3구간 + 6개월씩 6구간을 따로 돌리고, 구간마다 초기 자금·고점을 새로 잡는다.
+- **민감도**: `robustness_backtest.py` — MA 단기 3~10 × 장기 15~40 격자, 손절폭, 드로다운 한도를 바꿔 가며 수익률/MDD 비율을 비교한다. 현재 설정이 결과가 고른 "평지" 한가운데에 있는지, 급변하는 경계에서 먼지 본다. 거래가 10건 미만인 구간은 판단을 보류한다.
+- **옵션 비교**: `expert_backtest.py` — 현재 방식 대비 개선 옵션(변동성 비중·ATR 손절·MA200 필터) 조합 비교.
+- 비용: 수수료 매수·매도 각 0.05%, 슬리피지 0.05%(불리한 방향)를 모든 결과에 반영한다.
+- 백테스트 결과는 미래 수익을 보장하지 않는다. 실거래 투입 전 소액으로 먼저 검증한다.
 
 ## 테스트
 
@@ -125,5 +136,5 @@ cd frontend && npm run build && npm run lint
 - 실현 손익은 이 시스템의 `trades` 기록(실거래분)만 집계한다. 업비트에서 직접 한 매매는 반영되지 않는다.
 - 원화 마켓에 없는 코인(에어드랍 등)은 평가에서 제외된다.
 - 입출금 구간 분할 수익률은 아직 없다.
-- 백테스트에는 일일 손실 한도·드로다운 킬스위치·익절이 없다. 개선 옵션은 백테스트 API(`POST /api/backtest`)·화면에 노출하지 않았고 `run_period(enhance_opts=...)`·`scripts/expert_backtest.py`로만 돌린다.
+- 백테스트에는 익절이 없다. 일일 손실 한도·드로다운 가드·개선 옵션은 백테스트 API(`POST /api/backtest`)·화면에 노출하지 않았고 `run_period(...)`·`scripts/`의 검증 스크립트로만 돌린다.
 - 실거래: 시장가 매수가 일부만 체결되고 끝나는 경우(state `cancel`)는 체결된 수량만 기록한다 — 실주문으로 확인하지 못한 동작. 실주문 요청을 이미 보낸 뒤에 긴급 정지를 누르면 그 한 건은 되돌릴 수 없다 (결과는 기록). 일일 손실 기준값은 그날 엔진의 첫 틱 시점이라, 하루 중간에 켜거나 재시작하면 그 전 손실은 계산에 들어가지 않는다. 서버를 2개 이상 띄우면 잠금이 공유되지 않으므로 하나만 띄운다. 페이퍼 트레이딩 검증 없이 실거래로 가는 구조다. 거래 없는 캔들이 있는 구간은 조회할 때마다 다시 받는다.

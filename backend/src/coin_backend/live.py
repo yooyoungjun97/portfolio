@@ -1,6 +1,6 @@
 """실거래 매매 규칙과 주문 안전장치. 네트워크는 broker(기본 upbit 모듈)로만 — 테스트는 가짜 broker를 넣는다.
 
-확정 규칙 (뮤즈 설계, 운영자 지시):
+확정 규칙 (운영자 결정):
 - 종목 KRW-BTC 단일 (운영자 결정 2026-12-16 — 다종목 코드는 남겨두고 MARKETS만 BTC). 종목마다 따로 판단한다: 일봉(KST 09:00 시작), 5일선이 20일선을 상향 돌파한 다음 봉부터
   시장가 매수 (보유 중이면 추가 매수 없음), 하향 돌파한 다음 봉에 전량 시장가 매도.
 - 손절: 종목별 매수 체결 평균가 대비 -3%에 닿으면 즉시 그 종목 전량 시장가 매도 (실시간 시세).
@@ -162,7 +162,7 @@ def fmt_volume(v: float) -> str:
 
 class Trader:
     """실거래 계좌에서 한 종목의 봇 몫. 상태는 DB(settings·positions·trades)에 있으므로 재시작해도 그대로다.
-    positions의 종목 행 = 이 봇이 산 수량 (운영자이 직접 산 코인은 건드리지 않는다).
+    positions의 종목 행 = 이 봇이 산 수량 (운영자가 직접 산 코인은 건드리지 않는다).
     킬 스위치·활성화·일일 손실 한도는 계좌 전체 공통이다."""
 
     def __init__(self, conn: sqlite3.Connection, broker=upbit, sleep=clock.sleep, market: str = MARKETS[0]):
