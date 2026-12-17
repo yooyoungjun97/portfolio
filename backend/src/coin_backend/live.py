@@ -1,22 +1,21 @@
 """실거래 매매 규칙과 주문 안전장치. 네트워크는 broker(기본 upbit 모듈)로만 — 테스트는 가짜 broker를 넣는다.
 
 확정 규칙 (운영자 결정):
-- 종목 KRW-BTC·ETH·SOL·XRP 4종목 (운영자 결정 2026-12-17, 우선순위 BTC > ETH > SOL > XRP). 종목마다 따로 판단한다: 일봉(KST 09:00 시작), 5일선이 20일선을 상향 돌파한 다음 봉부터
+- 종목 KRW-BTC·ETH·SOL·XRP 4종목 분산 동시 보유 (split4, 운영자 결정 2026-12-17). 종목마다 따로 판단한다: 일봉(KST 09:00 시작), 5일선이 20일선을 상향 돌파한 다음 봉부터
   시장가 매수 (보유 중이면 추가 매수 없음), 하향 돌파한 다음 봉에 전량 시장가 매도.
 - 손절: 종목별 매수 체결 평균가 대비 -3%에 닿으면 즉시 그 종목 전량 시장가 매도 (실시간 시세).
 - 일일 손실 한도는 계좌 전체 기준: 오늘(KST) 전 종목 실현 + 미실현 변화가 운용 자금의 -5%에 닿으면
   그날 모든 종목의 신규 매수·전략 매도 중단 (손절만 유지).
-- 한 번에 한 종목만 보유: 매수 신호가 먼저 온 종목에 원화 잔고 전액(99.9%, 수수료 여유)을 넣는다.
-  어느 종목이든 보유 중이면 다른 종목 매수 신호는 무시하고, 보유 종목을 판 뒤에야 다른 종목을 산다.
-  같은 봉(같은 날)에 여러 종목 매수 신호가 함께 나면 MARKETS 순서가 우선한다.
-  '고정' 모드면 trade_budget_krw까지만 (잔고의 99.9%도 넘지 않음).
+- 분산 보유: 종목마다 슬롯 하나 (종목당 포지션 최대 1개 → 동시 최대 4개). 매수 금액 = 계좌 자산 × 1/4 × 변동성 비중.
+  계좌 자산 = 원화(대기 포함) + 봇 포지션 평가액, '고정' 모드면 min(자산, trade_budget_krw). 사용 가능 원화의 99.9%도 넘지 않는다.
+  (scripts/method_backtest.py split4와 같은 규칙)
 - 최소 주문 5,000원 미만은 주문하지 않는다.
 
 안전장치:
 - 실거래 활성화(live_enabled)는 기본 꺼짐, 킬 스위치가 걸리면 모든 종목에서 어떤 주문도 나가지 않는다. 주문 직전 DB에서 다시 읽는다.
 - 주문 직전 잔고 재조회 + 상한 재확인, /v1/orders/test 검증 후 실주문.
 - 중복 주문 방지: (1) 신호가 난 봉을 기록해 같은 신호로 두 번 사지/팔지 않는다 (2) 결과를 모르는 주문(pending)이 있으면
-  확인될 때까지 그 종목은 새 주문을, 다른 종목은 새 매수를 내지 않는다 (원화 잔고가 확정되지 않음)
+  확인될 때까지 그 종목은 새 주문을, 다른 종목은 새 매수를 내지 않는다 (원화 잔고·계좌 자산이 확정되지 않음)
   (3) 주문마다 새 identifier를 붙여 재시작 후 identifier로 결과를 찾는다. (1)(2)는 종목별 설정 키에 저장한다.
 - 출금·주문 취소 API는 없다.
 """
@@ -29,7 +28,7 @@ import uuid
 from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
-from math import floor
+from math import ceil, floor
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -39,7 +38,7 @@ from coin_backend.backtest import MAX_STOP_PCT, MIN_ORDER_KRW, TREND_MA, Candle,
 from coin_backend.pnl import FEE_RATE, realized_pnl
 
 KST = ZoneInfo("Asia/Seoul")
-MARKETS = ("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP")  # 순서 = 같은 날 동시 매수 신호의 우선순위
+MARKETS = ("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP")  # 종목마다 계좌 자산의 1/len(MARKETS) 슬롯
 UNIT = "day"
 MA_PARAMS = {"short": 5, "long": 20}
 ALL_IN_RATIO = 0.999  # 매수는 사용 가능 원화의 99.9%까지 (수수료 0.05% 여유)
@@ -66,12 +65,12 @@ ORDER_LOCK = threading.RLock()
 
 @dataclass
 class Config:
-    budget_mode: str = "all"  # 'all' = 원화 잔고 전액(99.9%), 'fixed' = trade_budget_krw까지
+    budget_mode: str = "all"  # 'all' = 계좌 자산 전체를 4등분, 'fixed' = min(자산, trade_budget_krw)를 4등분
     trade_budget_krw: float = 50_000
     stop_loss_pct: float = 3.0
     daily_loss_limit_pct: float = 5.0
     # 개선 옵션 (전부 기본 꺼짐 — 켜는 건 운영자 확인 후. 근거는 README '개선 옵션')
-    vol_sizing: bool = False  # 매수 비중 = 목표 변동성 / 최근 20일 변동성 (하한~100%, 최종 99.9% 상한)
+    vol_sizing: bool = False  # 매수 비중 = 목표 변동성 / 최근 20일 변동성 (하한~100%, 슬롯 예산에 곱함)
     target_vol_pct: float = 40.0  # 연율 %
     min_weight_pct: float = 25.0
     stop_mode: str = "fixed"  # 'fixed' = 매수가 -stop_loss_pct%, 'atr' = 매수가 - atr_mult × ATR(14)
@@ -147,12 +146,21 @@ def indicators(completed: list[Candle]) -> dict:
             "vol20": last(daily_vol(closes)), "atr14": last(atr(completed))}
 
 
-def buy_amount(cfg: Config, krw_available: float, weight: float = 1.0) -> int:
-    """이번 매수에 쓸 원화(정수). weight(0~1)는 변동성 비중. 어떤 경우에도 잔고의 99.9%와 (고정 모드면) 상한을 넘지 않는다."""
-    cap = krw_available * ALL_IN_RATIO
-    if cfg.budget_mode == "fixed":
-        cap = min(cap, cfg.trade_budget_krw)
-    return max(0, floor(cap * min(max(weight, 0.0), 1.0)))
+def slot_budget(cfg: Config, equity: float) -> float:
+    """종목 하나에 넣을 수 있는 최대 원화 = 운용 자산 ÷ 종목 수. 운용 자산 = 계좌 자산 (고정 모드면 상한까지)."""
+    base = min(equity, cfg.trade_budget_krw) if cfg.budget_mode == "fixed" else equity
+    return base / len(MARKETS)
+
+
+def min_buy_krw(cfg: Config) -> int:
+    """손절가까지 내려가도 최소 주문(5,000원) 이상으로 팔 수 있는 매수 금액 (+1% 여유: 수수료·슬리피지)."""
+    dist = MAX_STOP_PCT if cfg.stop_mode == "atr" else cfg.stop_loss_pct
+    return ceil(MIN_ORDER_KRW / (1 - dist / 100) * 1.01)
+
+
+def buy_amount(cfg: Config, krw_available: float, equity: float, weight: float = 1.0) -> int:
+    """이번 매수에 쓸 원화(정수) = 슬롯 예산 × weight(변동성 비중, 0~1). 사용 가능 원화의 99.9%를 넘지 않는다."""
+    return max(0, floor(min(slot_budget(cfg, equity) * min(max(weight, 0.0), 1.0), krw_available * ALL_IN_RATIO)))
 
 
 def fmt_volume(v: float) -> str:
@@ -321,28 +329,35 @@ class Trader:
             raise OrderBlocked(f"{self.market} 결과를 확인하지 못한 이전 주문이 있음 — 확인 전 새 주문 금지")
 
     def buy(self, now: datetime, reason: str, mark: tuple[str, str] | None = None,
-            meta: dict | None = None) -> dict | None:
+            meta: dict | None = None, prices: dict[str, float] | None = None) -> dict | None:
+        """prices = 보유 종목 시세 (계좌 자산 계산용). 보유 종목 시세를 모르면 매수하지 않는다."""
         with ORDER_LOCK:
-            self._buy(now, reason, mark, dict(meta or {}))
+            self._buy(now, reason, mark, dict(meta or {}), prices or {})
         return self._await_fill(now)  # 잠금 밖에서 기다린다: 다른 종목 손절·긴급 정지가 막히지 않게
 
-    def _buy(self, now: datetime, reason: str, mark: tuple[str, str] | None, meta: dict) -> None:
+    def _buy(self, now: datetime, reason: str, mark: tuple[str, str] | None, meta: dict,
+             prices: dict[str, float]) -> None:
         self._guard()
-        if held := self.positions():  # 한 번에 한 종목만: 보유 종목을 판 뒤에야 다른 종목을 산다
-            raise OrderBlocked(f"{', '.join(held)} 보유 중 — {self.market} 매수 안 함")
-        if self.any_pending():  # 다른 종목 주문 결과를 모르면 보유 여부·원화 잔고가 확정되지 않는다
+        if self.position():  # 종목당 슬롯 하나: 보유 중이면 추가 매수 없음
+            raise OrderBlocked(f"{self.market} 보유 중 — 추가 매수 안 함")
+        if self.any_pending():  # 다른 종목 주문 결과를 모르면 원화 잔고·계좌 자산이 확정되지 않는다
             raise OrderBlocked("다른 종목의 주문 결과 확인 대기 — 매수 보류")
-        if (dd := self.update_drawdown({}, now)) and dd["halted"]:  # 보유 종목 없음(위에서 확인) → 자산 = 원화
+        held = self.positions()
+        if missing := [m for m in held if not prices.get(m)]:
+            raise OrderBlocked(f"{', '.join(missing)} 시세 확인 전 — 계좌 자산을 몰라 {self.market} 매수 보류")
+        if (dd := self.update_drawdown(prices, now)) and dd["halted"]:
             raise OrderBlocked(f"드로다운 한도 -{self.cfg.drawdown_limit_pct:g}% 도달 — 신규 매수 중단 (고점 재설정 전까지)")
-        krw, _, _ = self.balances()  # 주문 직전 잔고 재확인
-        amount = buy_amount(self.cfg, krw, meta.get("weight", 1.0))
-        if amount < MIN_ORDER_KRW:
-            raise OrderBlocked(f"{self.market} 매수 가능 금액 {amount:,}원 < 최소 주문 {MIN_ORDER_KRW:,}원")
-        # 상한 재확인 (buy_amount가 지켜도 한 번 더: 이 줄이 마지막 방어선)
-        if amount > krw * ALL_IN_RATIO or (self.cfg.budget_mode == "fixed" and amount > self.cfg.trade_budget_krw):
+        krw, _, krw_total = self.balances()  # 주문 직전 잔고 재확인
+        equity = krw_total + sum(p["quantity"] * prices[m] for m, p in held.items())
+        amount = buy_amount(self.cfg, krw, equity, meta.get("weight", 1.0))
+        if amount < (low := min_buy_krw(self.cfg)):  # 그보다 작으면 손절 때 최소 주문 미만이라 못 판다
+            raise OrderBlocked(f"{self.market} 매수 가능 금액 {amount:,}원 < 손절 가능 최소 매수 {low:,}원")
+        # 상한 재확인 (buy_amount가 지켜도 한 번 더: 이 줄이 마지막 방어선. 고정 모드는 자산 계산과 무관하게 상한/4)
+        if amount > krw * ALL_IN_RATIO or amount > slot_budget(self.cfg, equity) or (
+                self.cfg.budget_mode == "fixed" and amount > self.cfg.trade_budget_krw / len(MARKETS)):
             raise OrderBlocked(f"{self.market} 매수 금액 {amount:,}원이 상한을 넘음")
         body = {"market": self.market, "side": "bid", "ord_type": "price", "price": str(amount)}
-        self._send(body, reason, now, mark, meta | {"amount": amount})
+        self._send(body, reason, now, mark, meta | {"amount": amount, "equity": round(equity)})
 
     def sell(self, price: float, now: datetime, reason: str, mark: tuple[str, str] | None = None,
              meta: dict | None = None) -> dict | None:
@@ -360,7 +375,7 @@ class Trader:
         volume = fmt_volume(min(pos["quantity"], coin))  # 봇이 산 수량까지만, 실제 잔고를 넘지 않게
         if float(volume) * price < MIN_ORDER_KRW:
             self.sync_position()  # 직접 팔아 잔고가 없으면 유령 포지션을 정리
-            self.drop_dust({self.market: price})  # 팔 수 없는 잔량이 다른 종목 매수까지 영원히 막지 않게
+            self.drop_dust({self.market: price})  # 팔 수 없는 잔량이 이 종목 슬롯을 영원히 막지 않게
             raise OrderBlocked(f"매도 금액 {float(volume) * price:,.0f}원 < 최소 주문 {MIN_ORDER_KRW:,}원 — 매도 불가")
         body = {"market": self.market, "side": "ask", "ord_type": "market", "volume": volume}
         self._send(body, reason, now, mark, meta)
@@ -486,7 +501,7 @@ class Trader:
 
     def drop_dust(self, prices: dict[str, float]) -> list[str]:
         """시세 기준 최소 주문(5,000원) 미만이라 팔 수 없는 봇 잔량을 관리에서 뺀다 (코인은 계좌에 그대로).
-        한 번에 한 종목 규칙에서 이런 잔량이 '보유 중'으로 남으면 모든 매수가 멈추기 때문이다."""
+        이런 잔량이 '보유 중'으로 남으면 그 종목 슬롯이 영원히 막히기 때문이다."""
         dropped = []
         for m, pos in self.positions().items():
             if prices.get(m) and pos["quantity"] * prices[m] < MIN_ORDER_KRW:
@@ -516,11 +531,10 @@ class Trader:
 
     def on_tick(self, price: float, now: datetime, entry: bool, exit_: bool, bar_ts: str,
                 stop_ok: bool = True, strategy_ok: bool = True, prices: dict[str, float] | None = None,
-                signals: dict[str, dict | None] | None = None, ind: dict | None = None) -> list[str]:
+                ind: dict | None = None) -> list[str]:
         """이 종목 시세 한 번 처리. 순서: 킬·비활성 → 미확인 주문 → 손절 → 일일 손실 한도(계좌 전체) → 전략.
         ind = 완성된 봉 지표 (indicators(), 매매 근거 기록·개선 옵션용. 없으면 옵션은 보수적으로 동작).
-        prices = 다른 종목 최근 시세 (계좌 전체 손실 계산용).
-        signals = 종목별 현재 봉 신호 {"bar", "entry", "exit"} (같은 날 동시 매수 신호 우선순위용, 엔진이 넘긴다).
+        prices = 다른 종목 최근 시세 (계좌 전체 손실·계좌 자산 계산용).
         일어난 일 목록."""
         prices = (prices or {}) | {self.market: price}
         if self.killed() or not self.enabled():
@@ -564,36 +578,17 @@ class Trader:
             self.sell(price, now, reason, mark=(SELL_BAR_KEY, bar_ts), meta=meta)
             done.append(reason)
         elif not pos and entry and db.get_setting(self.conn, key(BUY_BAR_KEY, self.market)) != bar_ts:
-            # 신호 기록(mark)은 남기지 않는다: 보유 종목을 판 뒤 같은 봉 안에서는 이 신호로 살 수 있어야 한다
-            self.drop_dust(prices)
-            if held := self.positions():
-                return done + [f"{', '.join(held)} 보유 중 — {self.market} 매수 신호 무시"]
-            if (wait := self._priority_wait(bar_ts, signals)) is not None:
-                return done + [wait]
             skip, meta = self.buy_plan(ind)
-            if skip:  # 이 봉 신호는 쓴 것으로 기록: 뒤 순위 종목이 이 종목을 기다리며 하루를 놓치지 않게
+            if skip:  # 이 봉 신호는 쓴 것으로 기록: 같은 필터 로그를 초마다 남기지 않게
                 self._mark((BUY_BAR_KEY, bar_ts))
                 self._log("info", skip)
                 return done + [skip]
             reason = f"{self.market} 이동평균 상향 돌파 ({MA_PARAMS["short"]}일선 > {MA_PARAMS["long"]}일선) — 시장가 매수"
             if meta["weight"] < 1:
                 reason += f" (변동성 비중 {meta['weight'] * 100:.0f}%)"
-            self.buy(now, reason, mark=(BUY_BAR_KEY, bar_ts), meta=meta)
+            self.buy(now, reason, mark=(BUY_BAR_KEY, bar_ts), meta=meta, prices=prices)
             done.append(reason)
         return done
-
-    def _priority_wait(self, bar_ts: str, signals: dict[str, dict | None] | None) -> str | None:
-        """앞 순위 종목(MARKETS 순서)이 같은 봉에 아직 처리 안 된 매수 신호를 갖고 있거나, 그 신호를 아직 모르면 양보한다.
-        signals가 None이면(엔진 밖 직접 호출) 확인하지 않는다."""
-        if signals is None:
-            return None
-        for m in MARKETS[:MARKETS.index(self.market)]:
-            sig = signals.get(m)
-            if not sig or sig["bar"] != bar_ts:
-                return f"{m} 오늘 신호 확인 전 — {self.market} 매수 대기 ({m} 우선)"
-            if sig["entry"] and db.get_setting(self.conn, key(BUY_BAR_KEY, m)) != bar_ts:
-                return f"{m} 매수 신호 동시 발생 — {m} 우선, {self.market} 매수 안 함"
-        return None
 
     def _log(self, level: str, msg: str) -> None:
         db.add_log(self.conn, level, f"[실거래] {msg}")

@@ -314,7 +314,7 @@ class Confirm(BaseModel):
 class LiveConfigUpdate(BaseModel):
     budget_mode: Literal["all", "fixed"] | None = None
     # 하한 10,000원: 5,000원어치를 사면 손절 때 5,000원 미만이 되어 팔 수 없다
-    trade_budget_krw: float | None = Field(None, ge=10_000, le=1e10)
+    trade_budget_krw: float | None = Field(None, ge=40_000, le=1e10)  # ÷4 슬롯 1만원: 손절 뒤에도 최소 주문 5,000원 이상으로 팔 수 있게
     stop_loss_pct: float | None = Field(None, gt=0, le=20)  # 손절은 끌 수 없다
     daily_loss_limit_pct: float | None = Field(None, gt=0, le=50)
     vol_sizing: bool | None = None

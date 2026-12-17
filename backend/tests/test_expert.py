@@ -74,25 +74,25 @@ IND = {"close": 100_000_000.0, "ma_short": 101e6, "ma_long": 99e6, "ma200": 80e6
 
 
 def test_buy_amount_weight_never_exceeds_caps():
-    assert live.buy_amount(live.Config(), 1_000_000, 0.5) == 499_500
-    assert live.buy_amount(live.Config(), 1_000_000, 1.7) == 999_000  # 1 초과 비중도 99.9%까지
-    assert live.buy_amount(live.Config(budget_mode="fixed", trade_budget_krw=50_000), 10_000_000, 0.5) == 25_000
+    assert live.buy_amount(live.Config(), 1_000_000, 1_000_000, 0.5) == 125_000
+    assert live.buy_amount(live.Config(), 1_000_000, 1_000_000, 1.7) == 250_000  # 1 초과 비중도 슬롯(1/4)까지
+    assert live.buy_amount(live.Config(budget_mode="fixed", trade_budget_krw=50_000), 10_000_000, 10_000_000, 0.5) == 6_250
 
 
 def test_vol_sizing_buy_records_detail(conn):
     b = FakeBroker(krw=1_000_000)
     acts = trader(conn, b, vol_sizing=True, target_vol_pct=40).on_tick(b.price, T0, True, False, BAR, ind=IND)
     assert "변동성 비중 50%" in acts[0]
-    assert b.orders[0]["price"] == "499500"  # 99.9% × 50%
+    assert b.orders[0]["price"] == "125000"  # 자산 1/4 × 50%
     d = json.loads(trades(conn)[0]["detail"])
-    assert d["weight"] == 0.5 and d["amount"] == 499_500 and d["ma_short"] == 101e6 and d["vol20"] == 80.0
+    assert d["weight"] == 0.5 and d["amount"] == 125_000 and d["ma_short"] == 101e6 and d["vol20"] == 80.0
     assert d["stop_mode"] == "fixed" and d["stop_price"] == pytest.approx(b.price * 0.97)
 
 
-def test_default_config_unchanged_full_buy_with_detail(conn):
+def test_default_config_quarter_buy_with_detail(conn):
     b = FakeBroker(krw=1_000_000)
     trader(conn, b).on_tick(b.price, T0, True, False, BAR, ind=IND)
-    assert b.orders[0]["price"] == "999000"  # 옵션 기본 꺼짐 → 기존과 같은 전액 매수
+    assert b.orders[0]["price"] == "250000"  # 옵션 기본 꺼짐 → 비중 100% = 자산의 1/4
     assert json.loads(trades(conn)[0]["detail"])["weight"] == 1.0
 
 
@@ -145,11 +145,11 @@ def test_strategy_sell_records_ma(conn):
 
 def test_drawdown_guard_blocks_new_buys_but_stop_loss_still_runs(conn):
     b = FakeBroker(krw=1_000_000)
-    t = trader(conn, b, drawdown_guard=True, drawdown_limit_pct=10)
+    t = trader(conn, b, drawdown_guard=True, drawdown_limit_pct=2)  # 자산 1/4만 들어가므로 한도를 작게
     t.update_drawdown({}, T0)
     assert t.drawdown()["peak"] == 1_000_000 and not t.drawdown()["halted"]
     t.on_tick(b.price, T0, True, False, BAR)  # 매수
-    b.price = 89e6  # 평가액 약 -11% → 한도 도달
+    b.price = 89e6  # BTC -11% → 계좌 자산 약 -2.8% → 한도 도달
     t.update_drawdown({"KRW-BTC": b.price}, T0)
     assert t.drawdown()["halted"]
     acts = t.on_tick(b.price, T0, False, False, BAR)  # 보유분 손절은 계속

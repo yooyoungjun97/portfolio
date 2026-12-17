@@ -123,15 +123,16 @@ def test_signal_golden_and_dead_cross():
 
 # ---- 운용 자금 상한 ----
 
-def test_buy_amount_all_mode_uses_999_of_balance():
-    assert live.buy_amount(live.Config(), 1_000_000) == 999_000
-    assert live.buy_amount(live.Config(), 1_234.5) == 1_233
+def test_buy_amount_is_quarter_of_equity_capped_by_balance():
+    assert live.buy_amount(live.Config(), 1_000_000, 1_000_000) == 250_000  # 계좌 자산의 1/4
+    assert live.buy_amount(live.Config(), 300_000, 2_000_000) == 299_700  # 원화가 모자라면 잔고의 99.9%
+    assert live.buy_amount(live.Config(), 1_000_000, 1_000_000, 0.5) == 125_000  # × 변동성 비중
 
 
 def test_buy_amount_fixed_mode_caps():
     cfg = live.Config(budget_mode="fixed", trade_budget_krw=50_000)
-    assert live.buy_amount(cfg, 10_000_000) == 50_000  # 돈이 더 있어도 상한까지만
-    assert live.buy_amount(cfg, 30_000) == 29_970  # 잔고가 적으면 잔고의 99.9%
+    assert live.buy_amount(cfg, 10_000_000, 10_000_000) == 12_500  # 돈이 더 있어도 상한의 1/4까지만
+    assert live.buy_amount(cfg, 30_000, 30_000) == 7_500  # 자산이 상한보다 적으면 자산의 1/4
 
 
 def test_buy_all_mode_order_body(conn):
@@ -140,12 +141,12 @@ def test_buy_all_mode_order_body(conn):
     assert acts == ["KRW-BTC 이동평균 상향 돌파 (5일선 > 20일선) — 시장가 매수"]
     body = b.orders[0]
     assert {k: body[k] for k in ("market", "side", "ord_type", "price")} == {
-        "market": "KRW-BTC", "side": "bid", "ord_type": "price", "price": "999000"}  # 원화 잔고 전액(99.9%)
+        "market": "KRW-BTC", "side": "bid", "ord_type": "price", "price": "250000"}  # 계좌 자산의 1/4
     assert "volume" not in body and body["identifier"].startswith("coinbot-")
-    assert b.tests[0]["price"] == "999000"  # 실주문 전에 주문 테스트
+    assert b.tests[0]["price"] == "250000"  # 실주문 전에 주문 테스트
     t = trades(conn)[0]
     assert t["side"] == "buy" and t["is_paper"] == 0 and "이동평균 상향 돌파" in t["reason"]
-    assert t["quantity"] == pytest.approx(999_000 / b.price) and t["fee"] == pytest.approx(999_000 * FEE)
+    assert t["quantity"] == pytest.approx(250_000 / b.price) and t["fee"] == pytest.approx(250_000 * FEE)
     pos = trader(conn, b).position()
     assert pos["avg_buy_price"] == pytest.approx(b.price)
 
@@ -153,15 +154,31 @@ def test_buy_all_mode_order_body(conn):
 def test_fixed_budget_never_exceeded(conn):
     b = FakeBroker(krw=5_000_000)
     trader(conn, b, budget_mode="fixed", trade_budget_krw=50_000).on_tick(b.price, T0, True, False, BAR)
-    assert b.orders[0]["price"] == "50000"
-    assert b.krw == pytest.approx(5_000_000 - 50_000 * (1 + FEE))
+    assert b.orders[0]["price"] == "12500"  # 상한 50,000원의 1/4
+    assert b.krw == pytest.approx(5_000_000 - 12_500 * (1 + FEE))
 
 
 def test_below_min_order_blocked(conn):
     b = FakeBroker(krw=4_000)
-    with pytest.raises(live.OrderBlocked, match="최소 주문"):
+    with pytest.raises(live.OrderBlocked, match="최소 매수"):
         trader(conn, b).on_tick(b.price, T0, True, False, BAR)
     assert b.orders == [] and b.tests == []
+
+
+def test_slot_too_small_to_sell_at_stop_is_not_bought(conn):
+    assert live.min_buy_krw(live.Config()) == 5_207  # 5,000 / 0.97 × 1.01
+    assert live.min_buy_krw(live.Config(stop_mode="atr")) == 6_313  # ATR 손절은 최대 -20%
+    b = FakeBroker(krw=20_800)  # 슬롯 5,200원: -3% 손절 때 5,044원 → 수수료·슬리피지면 못 팔 수 있다
+    with pytest.raises(live.OrderBlocked, match="손절 가능 최소 매수"):
+        trader(conn, b).on_tick(b.price, T0, True, False, BAR)
+    b.krw = 21_000  # 슬롯 5,250원 → 매수, 작은 하락에도 관리에서 빠지지 않는다
+    t = trader(conn, b)
+    t.on_tick(b.price, T0, True, False, BAR)
+    b.price *= 0.995
+    assert t.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR) == [] and t.position() is not None
+    b.price = 97_000_000  # 손절은 정상 체결
+    assert t.on_tick(b.price, T0 + timedelta(minutes=2), False, False, BAR)[0].startswith("손절")
+    assert [o["side"] for o in b.orders] == ["bid", "ask"]
 
 
 # ---- 손절 ----
@@ -177,7 +194,7 @@ def test_stop_loss_minus_3_pct_sells_all_at_market(conn):
     assert acts[0].startswith("손절 -3% 도달 KRW-BTC")
     sell = b.orders[-1]
     assert sell["side"] == "ask" and sell["ord_type"] == "market" and "price" not in sell
-    assert float(sell["volume"]) == pytest.approx(999_000 / 100_000_000, abs=1e-8)
+    assert float(sell["volume"]) == pytest.approx(250_000 / 100_000_000, abs=1e-8)
     assert t.position() is None
     assert trades(conn)[-1]["realized_pnl"] < 0
 
@@ -205,15 +222,15 @@ def test_strategy_sell_on_dead_cross(conn):
 
 def test_daily_loss_limit_halts_but_stop_loss_still_works(conn):
     b = FakeBroker()
-    t = trader(conn, b, stop_loss_pct=15)  # 손절보다 한도가 먼저 닿게
-    t.on_tick(b.price, T0, True, False, BAR)  # 운용 자금 = 1,000,000
-    b.price = 94_900_000  # 미실현 ≈ -51,000 + 수수료 → -5% 넘음
+    t = trader(conn, b, stop_loss_pct=25)  # 손절보다 한도가 먼저 닿게
+    t.on_tick(b.price, T0, True, False, BAR)  # 운용 자금 = 1,000,000, 매수 250,000
+    b.price = 79_000_000  # 미실현 ≈ -52,500 → -5% 넘음
     acts = t.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR)
     assert acts[0].startswith("일일 손실 한도 -5% 도달") and t.halted(T0)
     n = len(b.orders)
     t.on_tick(b.price, T0 + timedelta(hours=1), False, True, BAR)  # 전략 매도 신호 무시
     assert len(b.orders) == n and t.position() is not None
-    b.price = 84_000_000  # 손절(-15%)은 그대로 적용
+    b.price = 74_000_000  # 손절(-25%)은 그대로 적용
     assert t.on_tick(b.price, T0 + timedelta(hours=2), False, False, BAR)[0].startswith("손절")
     assert t.position() is None
 
@@ -327,7 +344,7 @@ def test_concurrent_reconcile_records_once(conn, tmp_path):
         th.join()
     with closing(db.connect(path)) as c:
         assert c.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 1
-        assert c.execute("SELECT quantity FROM positions").fetchone()[0] == pytest.approx(999_000 / b.price)
+        assert c.execute("SELECT quantity FROM positions").fetchone()[0] == pytest.approx(250_000 / b.price)
 
 
 def test_phantom_position_cleared_and_tick_continues(conn):
@@ -463,6 +480,7 @@ def test_api_enable_requires_confirm_and_kill_stops(api):
 
 
 def test_api_config_and_csrf(api):
+    assert api.put("/api/live/config", json={"trade_budget_krw": 39_999}).status_code == 422  # 종목당 1만원 미만
     r = api.put("/api/live/config", json={"budget_mode": "fixed", "trade_budget_krw": 70_000}).json()
     assert r["config"]["budget_mode"] == "fixed" and r["config"]["trade_budget_krw"] == 70_000
     assert api.put("/api/live/config", json={"stop_loss_pct": 0}).status_code == 422  # 손절은 끌 수 없음
@@ -509,80 +527,60 @@ def eth(conn, b, **cfg):
 
 
 @pytest.mark.usefixtures("four_markets")
-def test_first_signal_takes_all_and_other_market_is_ignored_while_held(conn):
+def test_split4_holds_four_markets_at_once_quarter_each(conn):
     b = FakeBroker(krw=1_000_000)
-    et, btc = eth(conn, b), trader(conn, b)
-    et.on_tick(b.eth_price, T0, True, False, BAR)  # ETH 신호가 먼저 → 원화 전액
-    assert b.orders[0]["market"] == "KRW-ETH" and b.orders[0]["price"] == "999000"
-    acts = btc.on_tick(b.price, T0 + timedelta(minutes=1), True, False, BAR)  # ETH 보유 중 BTC 신호
-    assert acts == ["KRW-ETH 보유 중 — KRW-BTC 매수 신호 무시"] and len(b.orders) == 1
-    with pytest.raises(live.OrderBlocked, match="보유 중"):
-        btc.buy(T0, "수동")
-    # ETH 하향 돌파로 판 뒤에는 (같은 봉 안이라도 아직 쓰지 않은) BTC 신호로 산다
-    et.on_tick(b.eth_price, T0 + timedelta(minutes=2), False, True, BAR)
-    btc.on_tick(b.price, T0 + timedelta(minutes=3), True, False, BAR)
-    assert [(o["market"], o["side"]) for o in b.orders] == [("KRW-ETH", "bid"), ("KRW-ETH", "ask"), ("KRW-BTC", "bid")]
-    assert et.position() is None and btc.position() is not None
-
-
-def sig(entry, bar=BAR):
-    return {"bar": bar, "entry": entry, "exit": False}
+    btc = trader(conn, b)
+    btc.on_tick(b.price, T0, True, False, BAR)
+    assert b.orders[0]["price"] == "250000"  # 계좌 자산 100만원의 1/4
+    prices = {"KRW-BTC": b.price}
+    for m in ("KRW-ETH", "KRW-SOL", "KRW-XRP"):  # 다른 종목 보유 중이어도 각자 슬롯으로 산다
+        trader(conn, b, market=m).on_tick(b.eth_price, T0, True, False, BAR, prices=prices)
+        prices[m] = b.eth_price
+    assert [o["market"] for o in b.orders] == list(FOUR)
+    # 계좌 자산(원화 + 보유 평가액)의 1/4: 앞 매수 수수료만큼 조금씩 줄고, 마지막은 남은 원화의 99.9%가 상한
+    assert [int(o["price"]) for o in b.orders] == [250_000, 249_968, 249_937, 249_470]
+    assert len(btc.positions()) == 4 and b.krw > 0
+    with pytest.raises(live.OrderBlocked, match="KRW-BTC 보유 중"):  # 종목당 포지션 하나
+        btc.buy(T0, "수동", prices=prices)
+    assert btc.on_tick(b.price, T0 + timedelta(days=1), True, False, NEXT_BAR, prices=prices) == []  # 보유 중 재신호 무시
+    assert len(b.orders) == 4
 
 
 @pytest.mark.usefixtures("four_markets")
-def test_same_day_signals_btc_has_priority(conn):
-    b = FakeBroker()
+def test_split4_sizes_by_equity_and_needs_held_prices(conn):
+    b = FakeBroker(krw=1_000_000)
+    trader(conn, b).on_tick(b.price, T0, True, False, BAR)  # BTC 250,000원
     et = eth(conn, b)
-    # ETH 틱이 먼저 와도 같은 봉에 BTC 매수 신호가 있으면 BTC 우선
-    acts = et.on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": sig(True), "KRW-ETH": sig(True)})
-    assert "KRW-BTC 우선" in acts[0] and b.orders == []
-    # BTC 신호를 아직 모르면(캔들 미조회) ETH는 기다린다
-    acts = et.on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": None, "KRW-ETH": sig(True)})
-    assert "확인 전" in acts[0] and b.orders == []
-    trader(conn, b).on_tick(b.price, T0, True, False, BAR)  # BTC가 산다
-    acts = et.on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": sig(True), "KRW-ETH": sig(True)})
-    assert acts == ["KRW-BTC 보유 중 — KRW-ETH 매수 신호 무시"]
-    assert [o["market"] for o in b.orders] == ["KRW-BTC"]
+    with pytest.raises(live.OrderBlocked, match="KRW-BTC 시세 확인 전"):  # 계좌 자산을 모르면 매수 안 함
+        et.on_tick(b.eth_price, T0, True, False, BAR)
+    b.price *= 2  # BTC 두 배 → 계좌 자산 ≈ 1,249,875
+    et.on_tick(b.eth_price, T0, True, False, BAR, prices={"KRW-BTC": b.price})
+    assert b.orders[-1]["price"] == "312468"  # floor(1,249,875 / 4)
+    assert json.loads(trades(conn)[-1]["detail"])["equity"] == 1_249_875
 
 
 @pytest.mark.usefixtures("four_markets")
-def test_eth_buys_when_btc_has_no_signal_today(conn):
-    b = FakeBroker()
-    eth(conn, b).on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": sig(False), "KRW-ETH": sig(True)})
-    assert [o["market"] for o in b.orders] == ["KRW-ETH"]
-
-
-@pytest.mark.usefixtures("four_markets")
-def test_four_market_priority_btc_eth_sol_xrp(conn):
-    b = FakeBroker()
-    sol, xrp = trader(conn, b, market="KRW-SOL"), trader(conn, b, market="KRW-XRP")
-    no = {"KRW-BTC": sig(False), "KRW-ETH": sig(False)}
-    # SOL·XRP 동시 신호 → SOL 우선, XRP는 사지 않는다
-    acts = xrp.on_tick(b.eth_price, T0, True, False, BAR, signals={**no, "KRW-SOL": sig(True), "KRW-XRP": sig(True)})
-    assert "KRW-SOL 우선" in acts[0] and b.orders == []
-    # ETH 신호가 있으면 SOL도 양보 (BTC > ETH > SOL)
-    acts = sol.on_tick(b.eth_price, T0, True, False, BAR, signals={"KRW-BTC": sig(False), "KRW-ETH": sig(True)})
-    assert "KRW-ETH 우선" in acts[0] and b.orders == []
-    # 앞 순위 세 종목에 신호가 없으면 XRP가 원화 전액으로 산다
-    xrp.on_tick(b.eth_price, T0, True, False, BAR, signals={**no, "KRW-SOL": sig(False), "KRW-XRP": sig(True)})
-    assert [(o["market"], o["price"]) for o in b.orders] == [("KRW-XRP", "999000")]
-    acts = sol.on_tick(b.eth_price, T0, True, False, BAR, signals={**no, "KRW-SOL": sig(True)})
-    assert acts == ["KRW-XRP 보유 중 — KRW-SOL 매수 신호 무시"]
+def test_split4_vol_weight_scales_slot(conn):
+    b = FakeBroker(krw=1_000_000)
+    trader(conn, b, vol_sizing=True).on_tick(b.price, T0, True, False, BAR, ind={"vol20": 80.0})  # 목표 40% → 비중 50%
+    assert b.orders[0]["price"] == "125000"  # 100만 × 1/4 × 50%
 
 
 @pytest.mark.usefixtures("four_markets")
 def test_daily_loss_limit_is_account_wide(conn):
     b = FakeBroker()
     btc, et = trader(conn, b), eth(conn, b)
-    btc.on_tick(b.price, T0, True, False, BAR)  # 기준 운용 자금 100만원, BTC 전액 매수
-    b.price = 97_000_000  # BTC 손절 → 실현 약 -3.1만원 (-3%, 한도 미달)
-    btc.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR)
-    et.on_tick(b.eth_price, T0 + timedelta(minutes=2), True, False, BAR)  # 남은 원화로 ETH 매수
-    b.eth_price *= 0.975  # ETH -2.5%: 종목 하나로는 손절·한도 모두 미달, 오늘 계좌 합계는 -5% 넘음
-    acts = et.on_tick(b.eth_price, T0 + timedelta(minutes=3), False, False, BAR)
+    live.save_config(conn, live.Config(stop_loss_pct=25))
+    btc, et = trader(conn, b), eth(conn, b)
+    btc.on_tick(b.price, T0, True, False, BAR)  # 기준 운용 자금 100만원, BTC 25만원
+    et.on_tick(b.eth_price, T0, True, False, BAR, prices={"KRW-BTC": b.price})  # ETH 약 25만원
+    b.price *= 0.9  # BTC -10% ≈ -2.5만원: 종목 하나로는 한도(-5만원) 미달
+    assert btc.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR, prices={"KRW-ETH": b.eth_price}) == []
+    b.eth_price *= 0.9  # ETH도 -10% → 계좌 합계 -5% 넘음
+    acts = et.on_tick(b.eth_price, T0 + timedelta(minutes=3), False, False, BAR, prices={"KRW-BTC": b.price})
     assert acts[0].startswith("일일 손실 한도 -5% 도달 (계좌 전체")
     n = len(b.orders)
-    et.on_tick(b.eth_price, T0 + timedelta(minutes=4), False, True, BAR)  # 전략 매도도 중단
+    et.on_tick(b.eth_price, T0 + timedelta(minutes=4), False, True, BAR, prices={"KRW-BTC": b.price})  # 전략 매도도 중단
     assert len(b.orders) == n and et.position() is not None
 
 
@@ -681,14 +679,14 @@ def test_api_status_per_market(api):
 def test_daily_loss_counts_midnight_gain_of_market_sold_today(conn):
     b = FakeBroker()
     et = eth(conn, b, stop_loss_pct=50)
-    et.on_tick(b.eth_price, T0 - timedelta(days=2), True, False, "2030-01-13T00:00:00")  # 이틀 전 ETH 50만원 매수
-    b.eth_price *= 1.4  # 자정 기준 +40% (미실현 약 +20만원)
+    et.on_tick(b.eth_price, T0 - timedelta(days=2), True, False, "2030-01-13T00:00:00")  # 이틀 전 ETH 25만원 매수
+    b.eth_price *= 1.4  # 자정 기준 +40% (미실현 약 +10만원)
     prices = {"KRW-ETH": b.eth_price}
     et.on_tick(b.eth_price, T0, False, False, BAR, prices=prices)  # 오늘 기준값 기록
-    b.eth_price = 5_000_000 * 1.1  # 오늘 크게 내린 뒤 +10%에서 매도 → 실현 +5만원, 오늘 변화는 약 -15만원
+    b.eth_price = 5_000_000 * 1.1  # 오늘 크게 내린 뒤 +10%에서 매도 → 실현 +2.5만원, 오늘 변화는 약 -7.5만원
     et.sell(b.eth_price, T0 + timedelta(minutes=1), "매도")
     assert et.position() is None and trades(conn)[-1]["realized_pnl"] > 0
-    assert et.today_pnl({}, T0 + timedelta(minutes=2)) < -140_000
+    assert et.today_pnl({}, T0 + timedelta(minutes=2)) < -70_000  # 운용 자금 약 110만원의 -5%(-5.5만원) 넘음
     trader(conn, b).on_tick(b.price, T0 + timedelta(minutes=2), True, False, BAR)  # BTC 틱에서 계좌 한도 판단
     assert et.halted(T0) and [o["market"] for o in b.orders] == ["KRW-ETH", "KRW-ETH"]  # BTC 매수 없음
 
@@ -700,7 +698,7 @@ def test_legacy_day_base_keeps_btc_baseline(conn):
 
 
 @pytest.mark.usefixtures("four_markets")
-def test_engine_same_day_signals_buy_btc_even_if_eth_tick_first(tmp_db):
+def test_engine_same_day_signals_buy_both_markets(tmp_db):
     b = FakeBroker()
     with closing(db.connect()) as c:
         db.set_setting(c, live.ENABLED_KEY, "1")
@@ -712,24 +710,24 @@ def test_engine_same_day_signals_buy_btc_even_if_eth_tick_first(tmp_db):
         await e.task
         return e
 
-    e = asyncio.run(go())
-    assert [(o["market"], o["side"]) for o in b.orders] == [("KRW-BTC", "bid")]
-    assert b.orders[0]["price"] == "999000"
-    assert "보유 중" in e.markets["KRW-ETH"]["note"]
+    asyncio.run(go())
+    assert [(o["market"], o["side"], o["price"]) for o in b.orders] == [
+        ("KRW-ETH", "bid", "250000"), ("KRW-BTC", "bid", "249968")]  # 순서와 상관없이 종목마다 1/4
 
 
 @pytest.mark.usefixtures("four_markets")
-def test_unsellable_dust_does_not_freeze_other_markets(conn):
-    b = FakeBroker(krw=10_000)
+def test_unsellable_dust_does_not_freeze_its_slot(conn):
+    b = FakeBroker(krw=22_000)
     btc = trader(conn, b)
-    btc.on_tick(b.price, T0, True, False, BAR)  # BTC 9,990원어치
-    b.price = 48_000_000  # -52%: 손절하려 해도 약 4,800원 → 최소 주문 미만
+    btc.on_tick(b.price, T0, True, False, BAR)  # BTC 5,500원어치 (2.2만원의 1/4)
+    b.price = 48_000_000  # -52% 갭: 손절하려 해도 약 2,640원 → 최소 주문 미만
     acts = btc.on_tick(b.price, T0 + timedelta(minutes=1), False, False, BAR)
     assert acts[0].startswith("손절 보류") and btc.position() is None  # 관리에서 제외, 코인은 계좌에 남음
     assert b.btc > 0
     b.krw += 100_000  # 입금
     eth(conn, b).on_tick(b.eth_price, T0 + timedelta(minutes=2), True, False, BAR)
-    assert [o["market"] for o in b.orders] == ["KRW-BTC", "KRW-ETH"]
+    btc.on_tick(b.price, T0 + timedelta(days=1), True, False, NEXT_BAR, prices={"KRW-ETH": b.eth_price})  # 슬롯 재사용
+    assert [o["market"] for o in b.orders] == ["KRW-BTC", "KRW-ETH", "KRW-BTC"]
 
 
 @pytest.mark.usefixtures("four_markets")
@@ -739,7 +737,6 @@ def test_after_same_bar_stop_loss_eth_may_buy_but_btc_not_again(conn):
     btc.on_tick(b.price, T0, True, False, BAR)
     b.price = 96_000_000
     btc.on_tick(b.price, T0 + timedelta(minutes=1), True, False, BAR)  # 손절
-    sigs = {"KRW-BTC": sig(True), "KRW-ETH": sig(True)}
-    assert btc.on_tick(b.price, T0 + timedelta(minutes=2), True, False, BAR, signals=sigs) == []  # 같은 신호 재매수 없음
-    et.on_tick(b.eth_price, T0 + timedelta(minutes=3), True, False, BAR, signals=sigs)  # BTC 신호는 이미 썼음 → ETH 가능
+    assert btc.on_tick(b.price, T0 + timedelta(minutes=2), True, False, BAR) == []  # 같은 신호 재매수 없음
+    et.on_tick(b.eth_price, T0 + timedelta(minutes=3), True, False, BAR)
     assert [(o["market"], o["side"]) for o in b.orders] == [("KRW-BTC", "bid"), ("KRW-BTC", "ask"), ("KRW-ETH", "bid")]

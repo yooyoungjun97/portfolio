@@ -65,9 +65,9 @@ async function call(path: string, method = 'GET', body?: unknown): Promise<Statu
   return d
 }
 
-const budgetText = (c: Config) => (c.budget_mode === 'all' ? '원화 잔고 전액 (99.9%)' : `고정 ${won(c.trade_budget_krw)}까지`)
+const budgetText = (c: Config) => (c.budget_mode === 'all' ? '계좌 자산 ÷ 종목 수' : `고정 ${won(c.trade_budget_krw)} ÷ 종목 수`)
 const ruleText = (s: Status) =>
-  `일봉 ${s.rules.ma.short}/${s.rules.ma.long} 이동평균 교차 · 매수 신호 시 운용 자금 전부${s.rules.markets.length > 1 ? ` · 한 번에 한 종목만 보유 · 같은 날 동시 신호면 ${s.rules.markets.map((m) => m.replace('KRW-', '')).join(' > ')} 우선` : ''}`
+  `일봉 ${s.rules.ma.short}/${s.rules.ma.long} 이동평균 교차 · ${s.rules.markets.length} 종목 분산 동시 보유 · 종목당 계좌 자산의 1/${s.rules.markets.length}${s.config.vol_sizing ? ' × 변동성 비중' : ''}`
 const optionsText = (c: Config) =>
   [
     c.vol_sizing && `변동성 비중(목표 ${c.target_vol_pct}%, 하한 ${c.min_weight_pct}%)`,
@@ -183,7 +183,7 @@ export default function LivePanel() {
           {!s.has_keys && <p className="note">.env에 업비트 키(자산조회·주문하기 권한)가 있어야 켤 수 있습니다.</p>}
           {!s.running && !s.killed && <ConfigForm key={JSON.stringify(s.config)} cfg={s.config} disabled={busy} onSave={(c) => run(() => call('/api/live/config', 'PUT', c))} />}
 
-          <h3>종목별 상태 · 보유 포지션 (엔진이 산 몫)</h3>
+          <h3>종목별 상태 · 보유 포지션 (엔진이 산 몫, {s.markets.filter((m) => m.position).length}/{s.markets.length} 보유)</h3>
           <table>
             <thead>
               <tr>
@@ -193,6 +193,7 @@ export default function LivePanel() {
                 <th scope="col">수량</th>
                 <th scope="col">매수 평균가</th>
                 <th scope="col">손절가</th>
+                <th scope="col">평가액</th>
                 <th scope="col">평가손익</th>
                 <th scope="col">상태</th>
               </tr>
@@ -206,6 +207,7 @@ export default function LivePanel() {
                   <td>{m.position ? qty(m.position.quantity) : '보유 없음'}</td>
                   <td>{m.position ? price(m.position.avg_buy_price) : '–'}</td>
                   <td>{m.position ? price(m.position.stop_price) : '–'}</td>
+                  <td>{m.position && m.last_price !== null ? won(m.position.quantity * m.last_price) : '–'}</td>
                   <td className={tone(m.position?.unrealized_pnl ?? 0)}>{m.position?.unrealized_pnl == null ? '–' : signedWon(m.position.unrealized_pnl)}</td>
                   <td className={m.error || m.pending_order ? 'reason error' : 'reason'}>
                     {m.pending_order ? `결과 확인 대기: ${m.pending_order.reason}` : m.error ?? m.note ?? ''}
@@ -302,14 +304,14 @@ function ConfigForm({ cfg, disabled, onSave }: { cfg: Config; disabled: boolean;
         <label>
           운용 자금
           <select value={c.budget_mode} onChange={(e) => setC({ ...c, budget_mode: e.target.value as Config['budget_mode'] })}>
-            <option value="all">원화 잔고 전액 (99.9%)</option>
-            <option value="fixed">고정 금액 상한</option>
+            <option value="all">계좌 자산 전체 (종목당 1/4)</option>
+            <option value="fixed">고정 금액 상한 (종목당 1/4)</option>
           </select>
         </label>
         {c.budget_mode === 'fixed' && (
           <label>
             상한 (원)
-            <input type="number" min={10000} step={1000} value={c.trade_budget_krw} onChange={(e) => setC({ ...c, trade_budget_krw: Number(e.target.value) })} />
+            <input type="number" min={40000} step={1000} value={c.trade_budget_krw} onChange={(e) => setC({ ...c, trade_budget_krw: Number(e.target.value) })} />
           </label>
         )}
         <label>
