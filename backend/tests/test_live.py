@@ -28,12 +28,16 @@ def http_error(status, name="invalid", message="거절"):
 
 
 class FakeBroker:
-    """업비트 흉내: 시장가 주문을 현재가에 즉시 체결. price·btc = KRW-BTC, eth_price·eth = KRW-ETH (SOL·XRP도 eth_price로 체결)."""
+    """업비트 흉내: 시장가 주문을 현재가에 즉시 체결. price·btc = KRW-BTC, eth_price·eth = KRW-ETH (SOL·XRP·NOT도 eth_price로 체결).
+    listed = KRW-NOT 거래 시작 여부 (tradable)."""
 
     def __init__(self, krw=1_000_000.0, btc=0.0, price=100_000_000.0, eth_price=5_000_000.0):
         self.krw, self.btc, self.price = krw, btc, price
         self.eth, self.eth_price = 0.0, eth_price
         self.sol = self.xrp = 0.0
+        setattr(self, "not", 0.0)  # NOT 잔고 (예약어라 getattr로)
+        self.listed = False
+        self.old_candles = []
         self.tests, self.orders, self.by_id = [], [], {}
         self.fail_test = self.fail_order = None
         self.fill = True  # False면 주문은 생기지만 응답이 끊긴 것처럼 (네트워크 오류)
@@ -42,7 +46,13 @@ class FakeBroker:
         return [{"currency": "KRW", "balance": str(self.krw), "locked": "0", "avg_buy_price": "0"},
                 {"currency": "BTC", "balance": str(self.btc), "locked": "0", "avg_buy_price": "0"},
                 *({"currency": c.upper(), "balance": str(getattr(self, c)), "locked": "0", "avg_buy_price": "0"}
-                  for c in ("eth", "sol", "xrp"))]
+                  for c in ("eth", "sol", "xrp", "not"))]
+
+    def tradable(self, market):
+        return self.listed
+
+    def get_candles(self, market, unit, count, to=None):
+        return self.old_candles  # 거래 시작 확인 기한보다 오래된 1분봉 (기본 없음 = 막 상장)
 
     def test_order(self, body):
         self.tests.append(body)
@@ -740,3 +750,176 @@ def test_after_same_bar_stop_loss_eth_may_buy_but_btc_not_again(conn):
     assert btc.on_tick(b.price, T0 + timedelta(minutes=2), True, False, BAR) == []  # 같은 신호 재매수 없음
     et.on_tick(b.eth_price, T0 + timedelta(minutes=3), True, False, BAR)
     assert [(o["market"], o["side"]) for o in b.orders] == [("KRW-BTC", "bid"), ("KRW-BTC", "ask"), ("KRW-ETH", "bid")]
+
+
+# ---- NOT 단기 슬롯 ----
+
+NOT = "KRW-NOT"
+
+
+def spot(conn, b, **cfg):
+    return trader(conn, b, market=NOT, **cfg)
+
+
+def test_spot_buys_5pct_once_then_take_profit_closes_slot(conn):
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    s = spot(conn, b)
+    assert s.spot_state() == "waiting"
+    s.on_spot_tick(10.0, T0)
+    assert b.orders == [{"market": NOT, "side": "bid", "ord_type": "price", "price": "50000",
+                         "identifier": b.orders[0]["identifier"]}]  # 계좌 자산 100만원의 5%
+    assert s.spot_state() == "holding"
+    buy = trades(conn)[-1]
+    d = json.loads(buy["detail"])
+    assert d["slot"] == "NOT 단기" and d["equity"] == 1_000_000 and d["amount"] == 50_000
+    assert d["take_profit_price"] == pytest.approx(10.5) and d["stop_price"] == pytest.approx(9.7)
+    assert s.on_spot_tick(10.49, T0) == [] and len(b.orders) == 1  # +5% 전: 아무것도 안 함
+    b.eth_price = 10.5  # 가짜 broker는 eth_price로 체결
+    acts = s.on_spot_tick(10.5, T0)
+    assert acts[0].startswith("[NOT 단기] 익절 +5% 도달") and b.orders[-1]["side"] == "ask"
+    assert s.spot_state() == "closed" and s.position() is None
+    sell = trades(conn)[-1]
+    assert sell["realized_pnl"] > 0 and "익절" in sell["reason"]
+    s.on_spot_tick(9.0, T0 + timedelta(hours=1))  # 슬롯 종료 — 다시 사지 않는다
+    assert len(b.orders) == 2
+
+
+def test_spot_stop_loss_minus_3_pct(conn):
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    s = spot(conn, b)
+    s.on_spot_tick(10.0, T0)
+    assert s.on_spot_tick(9.71, T0) == []
+    b.eth_price = 9.7
+    acts = s.on_spot_tick(9.7, T0)
+    assert acts[0].startswith("[NOT 단기] 손절 -3% 도달") and s.spot_state() == "closed"
+    assert trades(conn)[-1]["realized_pnl"] < 0
+    s.on_spot_tick(9.7, T0)
+    assert len(b.orders) == 2
+
+
+def test_spot_too_small_is_skipped_and_reported(conn):
+    b = FakeBroker(krw=100_000, eth_price=10.0)  # 5% = 5,000원 < 손절 여유 포함 최소 5,207원
+    s = spot(conn, b)
+    s.on_spot_tick(10.0, T0)
+    assert b.orders == [] and b.tests == [] and s.spot_state() == "skipped"
+    assert "매수하지 않고 슬롯 종료" in conn.execute("SELECT message FROM logs ORDER BY id DESC").fetchone()[0]
+    b.krw = 10_000_000
+    s.on_spot_tick(10.0, T0)
+    assert b.orders == []
+
+
+def test_spot_respects_kill_disabled_and_daily_halt(conn):
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    db.set_setting(conn, live.KILL_KEY, "1")
+    spot(conn, b).on_spot_tick(10.0, T0)
+    db.set_setting(conn, live.KILL_KEY, "0")
+    db.set_setting(conn, live.ENABLED_KEY, "0")
+    spot(conn, b).on_spot_tick(10.0, T0)
+    db.set_setting(conn, live.ENABLED_KEY, "1")
+    db.set_setting(conn, live.HALT_KEY, live.kst_date(T0))
+    spot(conn, b).on_spot_tick(10.0, T0)
+    assert b.orders == [] and spot(conn, b).spot_state() == "waiting"
+
+
+def test_spot_position_counts_in_daily_loss_and_split4_equity(conn):
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    live.save_config(conn, live.Config(daily_loss_limit_pct=1))  # 1만원
+    s = spot(conn, b)
+    s.on_spot_tick(10.0, T0)  # NOT 5만원 보유
+    btc = trader(conn, b)
+    with pytest.raises(live.OrderBlocked, match="KRW-NOT 시세 확인 전"):  # NOT 평가액 모르면 split4도 매수 안 함
+        btc.on_tick(b.price, T0, True, False, BAR)
+    # NOT 미실현도 계좌 전체 오늘 손익에 들어간다 (오늘 기준 미실현을 1만원 높여 손실 1만원+α를 만든다)
+    base = json.loads(db.get_setting(conn, live.DAY_BASE_KEY))
+    base["unrealized"][NOT] = 10_000
+    db.set_setting(conn, live.DAY_BASE_KEY, json.dumps(base))
+    acts = s.on_spot_tick(9.9, T0 + timedelta(minutes=1))
+    assert acts and acts[0].startswith("일일 손실 한도 -1% 도달") and s.halted(T0)
+
+
+def test_engine_spot_waits_for_listing_then_buys(tmp_db, monkeypatch):
+    monkeypatch.setattr("coin_backend.engine.LISTING_POLL_SEC", 0)
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    with closing(db.connect()) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+    polls = []
+
+    def tradable(m):
+        polls.append(m)
+        return len(polls) >= 3  # 세 번째 확인에서 거래 시작
+
+    b.tradable = tradable
+    seen = []
+
+    async def feed(markets, status):
+        seen.append(markets)
+        if markets == (NOT,):
+            for p in (10.0, 10.0, 10.5):
+                yield NOT, p
+                await asyncio.sleep(0)
+        await asyncio.Event().wait()
+
+    async def go():
+        e = Engine(feed=feed, candle_loader=lambda m, bar: candles_from([100.0] * 25), broker=b)
+        await e.start()
+        await asyncio.wait_for(e.spot_task, 5)  # 익절 후 슬롯 종료 → 태스크 끝
+        await e.stop()
+        return e
+
+    e = asyncio.run(go())
+    assert polls == [NOT] * 3 and (NOT,) in seen and live.MARKETS in seen  # split4와 별도 구독
+    assert [(o["market"], o["side"]) for o in b.orders] == [(NOT, "bid"), (NOT, "ask")]
+    assert e.markets[NOT]["state"] == "closed"
+
+
+def test_engine_spot_never_orders_before_listing(tmp_db, monkeypatch):
+    monkeypatch.setattr("coin_backend.engine.LISTING_POLL_SEC", 0)
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    with closing(db.connect()) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+    subscribed = []
+
+    async def feed(markets, status):
+        subscribed.append(markets)
+        await asyncio.Event().wait()
+        yield  # pragma: no cover
+
+    async def go():
+        e = Engine(feed=feed, candle_loader=lambda m, bar: candles_from([100.0] * 25), broker=b)
+        await e.start()
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        await e.stop()
+        return e
+
+    e = asyncio.run(go())
+    assert b.orders == [] and b.tests == [] and (NOT,) not in subscribed
+    assert "거래 시작 대기" in e.markets[NOT]["note"]
+
+
+def test_spot_buy_window_expires_instead_of_buying_late(conn):
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    db.set_setting(conn, live.HALT_KEY, live.kst_date(T0))  # 거래 시작 시점엔 일일 한도로 못 산다
+    s = spot(conn, b)
+    s.on_spot_tick(10.0, T0)
+    assert b.orders == [] and s.spot_state() == "waiting"
+    db.set_setting(conn, live.HALT_KEY, "")
+    acts = s.on_spot_tick(10.0, T0 + live.SPOT_BUY_WINDOW + timedelta(seconds=1))  # 한도는 풀렸지만 기한 지남
+    assert b.orders == [] and s.spot_state() == "expired" and "늦게 사지 않고" in acts[-1]
+
+
+def test_spot_unfilled_buy_is_not_rebought(conn):
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    db.set_setting(conn, live.key(live.SPOT_KEY, NOT), "bought")  # 주문은 나갔지만 체결 기록 없이 끝난 경우
+    s = spot(conn, b)
+    assert s.spot_state() == "unfilled"
+    s.on_spot_tick(10.0, T0)
+    assert b.orders == []
+
+
+def test_spot_listed_long_ago_is_not_bought_late(conn):
+    b = FakeBroker(krw=1_000_000, eth_price=10.0)
+    b.old_candles = [{"candle_date_time_utc": "2030-01-13T00:00:00"}]  # 엔진이 꺼져 있던 이틀 전에 이미 거래 시작
+    s = spot(conn, b)
+    acts = s.on_spot_tick(10.0, T0)
+    assert b.orders == [] and s.spot_state() == "expired" and "늦게 사지 않고" in acts[-1]

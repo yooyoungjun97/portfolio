@@ -33,6 +33,21 @@ def krw_markets() -> set[str]:
     return _krw_markets
 
 
+def tradable(market: str) -> bool:
+    """신규 상장 확인 (캐시 없음): 마켓 목록에 있고 실제 체결이 있었으면 True. 상장 연기·거래 시작 전이면 False."""
+    if market not in {m["market"] for m in _get("/market/all")}:
+        return False
+    if _krw_markets is not None:  # 대시보드 현재가 조회(get_prices)가 새 종목을 빼먹지 않게
+        _krw_markets.add(market)
+    try:
+        t = _get("/ticker", {"markets": market})
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code in (400, 404):  # 목록엔 있지만 시세가 아직 없음 = 거래 전
+            return False
+        raise
+    return bool(t) and float(t[0].get("acc_trade_volume_24h") or 0) > 0
+
+
 def get_prices(markets: list[str]) -> dict[str, float]:
     """현재가. 원화 마켓에 없는 종목은 결과에서 빠진다."""
     valid = [m for m in markets if m in krw_markets()]

@@ -16,7 +16,7 @@ type Config = {
   drawdown_limit_pct: number
 }
 // 매매 근거 (백엔드 trades.detail)
-type Detail = Partial<{ close: number | null; ma_short: number | null; ma_long: number | null; ma200: number | null; vol20: number | null; atr14: number | null; weight: number; amount: number; stop_mode: string; stop_price: number | null }>
+type Detail = Partial<{ close: number | null; ma_short: number | null; ma_long: number | null; ma200: number | null; vol20: number | null; atr14: number | null; weight: number; amount: number; stop_mode: string; stop_price: number | null; slot: string; equity: number; pct_of_equity: number; take_profit_price: number }>
 type Position = { quantity: number; avg_buy_price: number; entered_at: string; current_price: number | null; stop_price: number; unrealized_pnl: number | null }
 type Market = {
   market: string
@@ -28,6 +28,17 @@ type Market = {
   pending_order: { side: string; reason: string } | null
   position: Position | null
 }
+type Spot = {
+  market: string
+  state: 'waiting' | 'ordering' | 'holding' | 'closed' | 'unfilled' | 'skipped' | 'expired'
+  last_price: number | null
+  note: string | null
+  error: string | null
+  pending_order: { side: string; reason: string } | null
+  rules: { pct_of_equity: number; take_profit_pct: number; stop_loss_pct: number }
+  position: (Position & { take_profit_price: number }) | null
+}
+const SPOT_STATE: Record<Spot['state'], string> = { waiting: '거래 시작 대기', ordering: '주문 결과 확인 중', holding: '보유 중', closed: '종료 (재매수 없음)', unfilled: '매수 미체결 — 종료 (재매수 없음)', skipped: '금액 미달로 건너뜀', expired: '매수 기한(거래 시작 후 1시간) 지나 종료' }
 type Order = { id: number; executed_at: string; market: string; side: 'buy' | 'sell'; price: number; quantity: number; fee: number; realized_pnl: number | null; reason: string; detail: Detail | null }
 type Status = {
   has_keys: boolean
@@ -40,6 +51,7 @@ type Status = {
   reconnects: number
   error: string | null
   markets: Market[]
+  spot: Spot
   config: Config
   orders: Order[]
   logs: { created_at: string; level: string; message: string }[]
@@ -82,12 +94,16 @@ const detailText = (d: Detail | null) => {
   if (!d) return ''
   const n = (v: number | null | undefined, f: (x: number) => string) => (v == null ? null : f(v))
   return [
+    d.slot ?? null,
+    n(d.equity, (v) => `계좌 자산 ${won(v)}`),
+    n(d.pct_of_equity, (v) => `${v}%`),
     n(d.ma_short, (v) => `단기선 ${price(v)}`),
     n(d.ma_long, (v) => `장기선 ${price(v)}`),
     n(d.ma200, (v) => `MA200 ${price(v)}`),
     n(d.vol20, (v) => `변동성 ${v.toFixed(0)}%`),
     n(d.weight, (v) => `비중 ${(v * 100).toFixed(0)}%`),
     n(d.amount, (v) => `주문 ${won(v)}`),
+    n(d.take_profit_price, (v) => `익절가 ${price(v)}`),
     n(d.stop_price, (v) => `손절가 ${price(v)}${d.stop_mode === 'atr' ? ' (ATR)' : ''}`),
   ]
     .filter(Boolean)
@@ -130,7 +146,7 @@ export default function LivePanel() {
   const enable = () => {
     if (!s) return
     const typed = window.prompt(
-      `실제 돈으로 주문이 나갑니다.\n\n종목 ${s.markets.map((m) => m.market).join(', ')}\n${ruleText(s)}\n운용 자금: ${budgetText(s.config)}\n손절 ${stopText(s.config)} · 일일 손실 한도 -${s.config.daily_loss_limit_pct}%\n개선 옵션: ${optionsText(s.config) || '없음'}\n\n계속하려면 '${s.confirm_phrase}'를 입력하세요.`,
+      `실제 돈으로 주문이 나갑니다.\n\n종목 ${s.markets.map((m) => m.market).join(', ')}\n${ruleText(s)}\n운용 자금: ${budgetText(s.config)}\n손절 ${stopText(s.config)} · 일일 손실 한도 -${s.config.daily_loss_limit_pct}%\n개선 옵션: ${optionsText(s.config) || '없음'}\n${s.spot.market} 단기 슬롯: ${SPOT_STATE[s.spot.state]} (거래 시작 시 계좌 자산의 ${s.spot.rules.pct_of_equity}% 1회 매수, 익절 +${s.spot.rules.take_profit_pct}% / 손절 -${s.spot.rules.stop_loss_pct}%)\n\n계속하려면 '${s.confirm_phrase}'를 입력하세요.`,
     )
     if (typed === null) return
     run(() => call('/api/live/enable', 'POST', { confirm: typed }))
@@ -217,6 +233,18 @@ export default function LivePanel() {
               ))}
             </tbody>
           </table>
+
+          <h3>
+            {s.spot.market} 단기 슬롯 (계좌 자산의 {s.spot.rules.pct_of_equity}% · 익절 +{s.spot.rules.take_profit_pct}% · 손절 -{s.spot.rules.stop_loss_pct}% · 1회)
+          </h3>
+          <p className={s.spot.error || s.spot.pending_order ? 'reason error' : 'reason'}>
+            {SPOT_STATE[s.spot.state]}
+            {s.spot.last_price !== null && ` · 현재가 ${price(s.spot.last_price)}`}
+            {s.spot.position &&
+              ` · 수량 ${qty(s.spot.position.quantity)} · 매수가 ${price(s.spot.position.avg_buy_price)} · 익절가 ${price(s.spot.position.take_profit_price)} · 손절가 ${price(s.spot.position.stop_price)}` +
+                (s.spot.position.unrealized_pnl == null ? '' : ` · 평가손익 ${signedWon(s.spot.position.unrealized_pnl)}`)}
+            {(s.spot.pending_order ? ` · 결과 확인 대기: ${s.spot.pending_order.reason}` : '') + ((s.spot.error ?? s.spot.note) ? ` · ${s.spot.error ?? s.spot.note}` : '')}
+          </p>
 
           <h3>최근 주문 (체결 기록)</h3>
           {s.orders.length === 0 ? (
