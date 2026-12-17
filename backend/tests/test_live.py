@@ -490,7 +490,7 @@ def test_jwt_query_hash_matches_upbit_spec(monkeypatch):
 
 
 # ---- 다중 종목 ----
-# 실거래 기본은 KRW-BTC 단일(운영자 결정 2026-12-16)이지만 다종목 코드는 남겨두므로 4종목으로 바꿔 검증한다.
+# 실거래 기본은 4종목(운영자 결정 2026-12-17). four_markets 픽스처는 기본값이 바뀌어도 다종목 테스트가 유지되게 둔다.
 
 FOUR = ("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP")
 
@@ -500,8 +500,8 @@ def four_markets(monkeypatch):
     monkeypatch.setattr(live, "MARKETS", FOUR)
 
 
-def test_default_is_btc_only_ma_5_20():
-    assert live.MARKETS == ("KRW-BTC",) and live.MA_PARAMS == {"short": 5, "long": 20}
+def test_default_is_four_markets_ma_5_20():
+    assert live.MARKETS == FOUR and live.MA_PARAMS == {"short": 5, "long": 20}
 
 
 def eth(conn, b, **cfg):
