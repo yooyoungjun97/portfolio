@@ -1,15 +1,21 @@
 """실거래 매매 규칙과 주문 안전장치. 네트워크는 broker(기본 upbit 모듈)로만 — 테스트는 가짜 broker를 넣는다.
 
 확정 규칙 (운영자 결정):
-- 종목 KRW-BTC·ETH·SOL·XRP 4종목 분산 동시 보유 (split4, 운영자 결정 2026-12-17). 종목마다 따로 판단한다: 일봉(KST 09:00 시작), 5일선이 20일선을 상향 돌파한 다음 봉부터
-  시장가 매수 (보유 중이면 추가 매수 없음), 하향 돌파한 다음 봉에 전량 시장가 매도.
+- 종목 KRW-BTC·ETH 2종목 분산 동시 보유 (운영자 결정 2026-12-21). SOL·XRP는 신규 매수 중단, 기존 보유분은 정리 전용. 종목마다 따로 판단한다: 일봉(KST 09:00 시작), 완성된 전일 봉 기준
+  전일 종가 > 5일선(전일 포함 5일 종가 평균) 이고 5일선이 전전일 5일선보다 높으면 시장가 매수 (보유 중이면 추가 매수 없음),
+  전일 종가 < 5일선이면 전량 시장가 매도. 같거나 5일선을 계산할 데이터가 모자라면 신호 없음 (백테스트 above_ma5와 같은 규칙).
 - 손절: 종목별 매수 체결 평균가 대비 -3%에 닿으면 즉시 그 종목 전량 시장가 매도 (실시간 시세).
 - 일일 손실 한도는 계좌 전체 기준: 오늘(KST) 전 종목 실현 + 미실현 변화가 운용 자금의 -5%에 닿으면
   그날 모든 종목의 신규 매수·전략 매도 중단 (손절만 유지).
-- 분산 보유: 종목마다 슬롯 하나 (종목당 포지션 최대 1개 → 동시 최대 4개). 매수 금액 = 계좌 자산 × 1/4 × 변동성 비중.
+- 분산 보유: 종목마다 슬롯 하나 (종목당 포지션 최대 1개 → 동시 최대 2개). 매수 금액 = 계좌 자산 × 1/2 × 변동성 비중.
   계좌 자산 = 원화(대기 포함) + 봇 포지션 평가액, '고정' 모드면 min(자산, trade_budget_krw). 사용 가능 원화의 99.9%도 넘지 않는다.
   (scripts/method_backtest.py split4와 같은 규칙)
 - 최소 주문 5,000원 미만은 주문하지 않는다.
+- 부분 익절 (운영자 결정 2026-12-20, 기본 켜짐): 평균 매수가 대비 +10% 도달 시 보유 수량의 1/3 시장가 매도, 포지션당 1회.
+  나머지는 기존 규칙(5일선 이탈 매도·손절) 그대로이고 손절가는 원래 매수가 기준. 전략 매도로 취급 (일일 한도 중단 중엔 안 함).
+- 하락장 절반 (운영자 결정 2026-12-21, 기본 켜짐): BTC 전일 종가 < BTC 20일선(전일 포함 20일 종가 평균)이면 모든 종목의
+  목표 금액을 슬롯 예산의 절반으로 (신규 진입·부족분 추가 매수 모두). 보유분은 강제 매도하지 않는다.
+  BTC 데이터 부족·조회 실패면 전액 목표로 동작하고 매수 사유·엔진 기록에 남긴다.
 
 안전장치:
 - 실거래 활성화(live_enabled)는 기본 꺼짐, 킬 스위치가 걸리면 모든 종목에서 어떤 주문도 나가지 않는다. 주문 직전 DB에서 다시 읽는다.
@@ -34,13 +40,17 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from coin_backend import db, upbit
-from coin_backend.backtest import MAX_STOP_PCT, MIN_ORDER_KRW, TREND_MA, Candle, atr, daily_vol, signals, sma, vol_weight
+from coin_backend.backtest import MAX_STOP_PCT, MIN_ORDER_KRW, TREND_MA, Candle, atr, daily_vol, sma, vol_weight
 from coin_backend.pnl import FEE_RATE, realized_pnl
 
 KST = ZoneInfo("Asia/Seoul")
-MARKETS = ("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP")  # 종목마다 계좌 자산의 1/len(MARKETS) 슬롯
+MARKETS = ("KRW-BTC", "KRW-ETH")  # 신규 매수 종목, 종목마다 계좌 자산의 1/len(MARKETS) 슬롯
+LEGACY_MARKETS = ("KRW-SOL", "KRW-XRP")  # 신규 매수 중단, 기존 보유분 정리 전용 (SOL은 매수가 위 오면 전량 매도, 손절 유지)
+ALL_MARKETS = MARKETS + LEGACY_MARKETS
 UNIT = "day"
-MA_PARAMS = {"short": 5, "long": 20}
+MA_PERIOD = 5  # 신호: 전일 종가와 이 기간 이동평균(5일선)을 비교
+REGIME_MARKET, REGIME_MA = "KRW-BTC", 20  # 하락장 판단: BTC 전일 종가 < BTC 20일선
+assert REGIME_MARKET in MARKETS  # 엔진이 이 종목 일봉 상태를 MARKETS 루프에서 꺼내 쓴다
 ALL_IN_RATIO = 0.999  # 매수는 사용 가능 원화의 99.9%까지 (수수료 0.05% 여유)
 
 ENABLED_KEY = "live_enabled"  # "1"일 때만 주문. 대시보드에서 확인 후 켠다
@@ -50,12 +60,15 @@ CONFIG_KEY = "live_config"
 BUY_BAR_KEY = "live_buy_signal_bar"  # 매수 주문을 낸 신호 봉 (같은 신호로 다시 사지 않는다)
 SELL_BAR_KEY = "live_sell_signal_bar"
 PENDING_KEY = "live_pending_order"  # 결과 확인 전 주문 {"identifier", "side", "reason", "body"}
+TOPUP_BAR_KEY = "live_topup_signal_bar"  # 부족분 추가 매수를 판단한 신호 봉 (봉당 한 번만 판단)
+PARTIAL_TP_KEY = "live_partial_tp"  # 부분 익절을 시도한 포지션의 entered_at (새 포지션이면 값이 달라 다시 적용)
 # 계좌 전체 키
 HALT_KEY = "live_halted_date"  # 일일 손실 한도에 닿은 KST 날짜
 DAY_BASE_KEY = "live_day_base"  # {"date", "unrealized": {종목: 값}, "capital"} — 그날 기준값
 DRAWDOWN_KEY = "live_drawdown"  # {"peak", "equity", "at", "halted"} — 계좌 고점 대비 낙폭 킬스위치. ""=고점 새로 잡음
 CONFIRM_PHRASE = "실거래 시작"
 STOP_LOSS_PREFIX = "손절"
+PARTIAL_TP_PREFIX = "부분 익절"
 ORDER_WAIT = (0.3, 0.5, 1.0, 1.5, 2.0)  # 시장가 주문 체결 확인 재조회 간격(초)
 UNKNOWN_ORDER_GRACE_SEC = 300  # 결과 모르는 주문이 조회에 404면, 이 시간이 지나야 '생성 안 됨'으로 본다
 # 주문·결과 기록은 한 번에 하나만: 엔진 스레드와 긴급 정지 요청이 같은 주문을 두 번 기록하거나,
@@ -65,7 +78,7 @@ ORDER_LOCK = threading.RLock()
 
 @dataclass
 class Config:
-    budget_mode: str = "all"  # 'all' = 계좌 자산 전체를 4등분, 'fixed' = min(자산, trade_budget_krw)를 4등분
+    budget_mode: str = "all"  # 'all' = 계좌 자산 전체를 2등분, 'fixed' = min(자산, trade_budget_krw)를 2등분
     trade_budget_krw: float = 50_000
     stop_loss_pct: float = 3.0
     daily_loss_limit_pct: float = 5.0
@@ -78,6 +91,10 @@ class Config:
     trend_filter: bool = False  # 전일 종가 < MA200 이면 매수 신호 무시
     drawdown_guard: bool = False  # 계좌 자산이 고점 대비 drawdown_limit_pct% 떨어지면 신규 매수 중단 (손절·매도는 계속)
     drawdown_limit_pct: float = 10.0
+    partial_tp: bool = True  # 운영자 승인으로 기본 켜짐: +partial_tp_pct% 도달 시 보유 수량 × partial_tp_fraction 매도, 포지션당 1회
+    partial_tp_pct: float = 10.0
+    partial_tp_fraction: float = 1 / 3
+    regime_half: bool = True  # 운영자 승인으로 기본 켜짐: BTC 전일 종가 < BTC 20일선이면 목표 금액 절반
 
 
 def key(base: str, market: str) -> str:
@@ -130,19 +147,22 @@ def kst_midnight_utc(now: datetime) -> str:
 
 
 def signal(completed: list[Candle], bar_ts: str, price: float) -> tuple[bool, bool]:
-    """(매수, 매도) 신호 — 진행 중인 봉 기준. 백테스트와 같은 signals('ma_cross')로 완성된 봉만 본다:
-    봉 i의 신호 = 봉 i-2 → i-1 종가 사이에 단기선(MA_PARAMS)이 장기선을 상향(매수)·하향(매도) 돌파."""
-    c = completed + [Candle(bar_ts, price, price, price, price)]
-    entry, exit_, _ = signals("ma_cross", c, MA_PARAMS)
-    return entry[-1] is not None, exit_[-1] is not None
+    """(매수, 매도) 신호 — 진행 중인 봉 기준, 완성된 봉만 본다 (백테스트 above_ma5와 같은 규칙. bar_ts·price는 안 씀).
+    매수: 전일 종가 > 5일선 이고 5일선 > 전전일 5일선. 매도: 전일 종가 < 5일선. 같거나 데이터 부족이면 신호 없음."""
+    closes = [x.close for x in completed]
+    ma = sma(closes, MA_PERIOD)
+    if len(ma) < 2 or ma[-2] is None:
+        return False, False
+    return closes[-1] > ma[-1] > ma[-2], closes[-1] < ma[-1]
 
 
 def indicators(completed: list[Candle]) -> dict:
     """완성된 봉 기준 최신 지표 (백테스트 enhance()가 봉 i 판단에 쓰는 봉 i-1 값과 같다). 데이터가 모자라면 None."""
     closes = [x.close for x in completed]
     last = lambda xs: xs[-1] if xs else None  # noqa: E731
-    return {"close": last(closes), "ma_short": last(sma(closes, MA_PARAMS["short"])),
-            "ma_long": last(sma(closes, MA_PARAMS["long"])), "ma200": last(sma(closes, TREND_MA)),
+    ma = sma(closes, MA_PERIOD)
+    return {"close": last(closes), "ma5": last(ma), "ma5_prev": ma[-2] if len(ma) > 1 else None,
+            "ma200": last(sma(closes, TREND_MA)), "ma20": last(sma(closes, REGIME_MA)),
             "vol20": last(daily_vol(closes)), "atr14": last(atr(completed))}
 
 
@@ -158,9 +178,11 @@ def min_buy_krw(cfg: Config) -> int:
     return ceil(MIN_ORDER_KRW / (1 - dist / 100) * 1.01)
 
 
-def buy_amount(cfg: Config, krw_available: float, equity: float, weight: float = 1.0) -> int:
-    """이번 매수에 쓸 원화(정수) = 슬롯 예산 × weight(변동성 비중, 0~1). 사용 가능 원화의 99.9%를 넘지 않는다."""
-    return max(0, floor(min(slot_budget(cfg, equity) * min(max(weight, 0.0), 1.0), krw_available * ALL_IN_RATIO)))
+def buy_amount(cfg: Config, krw_available: float, equity: float, weight: float = 1.0, held: float = 0.0) -> int:
+    """이번 매수에 쓸 원화(정수) = 슬롯 예산 × weight(변동성 비중, 0~1) − held(이미 보유한 평가액).
+    사용 가능 원화의 99.9%를 넘지 않는다."""
+    target = slot_budget(cfg, equity) * min(max(weight, 0.0), 1.0)
+    return max(0, floor(min(target - held, krw_available * ALL_IN_RATIO)))
 
 
 def fmt_volume(v: float) -> str:
@@ -174,7 +196,7 @@ class Trader:
     킬 스위치·활성화·일일 손실 한도는 계좌 전체 공통이다."""
 
     def __init__(self, conn: sqlite3.Connection, broker=upbit, sleep=clock.sleep, market: str = MARKETS[0]):
-        if market not in MARKETS:
+        if market not in ALL_MARKETS:
             raise ValueError(f"지원하지 않는 종목: {market}")
         self.conn, self.broker, self.sleep, self.market = conn, broker, sleep, market
         self.coin = market.split("-")[1]
@@ -228,12 +250,21 @@ class Trader:
     def buy_plan(self, ind: dict | None) -> tuple[str | None, dict]:
         """(매수 안 하는 이유 | None, 기록할 근거). 추세 필터·변동성 비중·ATR 손절 거리를 정한다."""
         ind = ind or {}
-        meta = {k: ind.get(k) for k in ("close", "ma_short", "ma_long", "ma200", "vol20", "atr14")}
+        meta = {k: ind.get(k) for k in ("close", "ma5", "ma5_prev", "ma200", "vol20", "atr14")}
         cfg = self.cfg
         if cfg.trend_filter and (ind.get("ma200") is None or ind["close"] < ind["ma200"]):
             ma200 = "데이터 부족" if ind.get("ma200") is None else f"{ind['ma200']:,.0f}원"
             return f"{self.market} 장기 추세 필터: 전일 종가가 MA{TREND_MA}({ma200}) 아래 — 매수 신호 무시", meta
         meta["weight"] = vol_weight(ind.get("vol20"), cfg.target_vol_pct, cfg.min_weight_pct) if cfg.vol_sizing else 1.0
+        if cfg.regime_half:
+            btc, ma20 = ind.get("btc_close"), ind.get("btc_ma20")
+            meta |= {"btc_close": btc, "btc_ma20": ma20}
+            if btc is None or ma20 is None:  # 판단 못 하면 매매를 멈추지 않고 전액 목표
+                meta["regime"] = "unknown"
+            elif btc < ma20:
+                meta["regime"], meta["weight"] = "down", meta["weight"] * 0.5
+            else:
+                meta["regime"] = "up"
         meta["stop_mode"] = cfg.stop_mode
         if cfg.stop_mode == "atr" and ind.get("atr14"):
             meta["atr_dist"] = cfg.atr_mult * ind["atr14"]
@@ -244,7 +275,7 @@ class Trader:
         return json.loads(raw) if raw else None
 
     def any_pending(self) -> bool:
-        return any(self.pending(m) for m in MARKETS)
+        return any(self.pending(m) for m in ALL_MARKETS)
 
     def _set_pending(self, value: dict | None) -> None:
         db.set_setting(self.conn, key(PENDING_KEY, self.market), json.dumps(value) if value else "")
@@ -253,7 +284,7 @@ class Trader:
         return self.conn.execute("SELECT * FROM positions WHERE market=?", (market or self.market,)).fetchone()
 
     def positions(self) -> dict[str, sqlite3.Row]:
-        return {m: p for m in MARKETS if (p := self.position(m))}
+        return {m: p for m in ALL_MARKETS if (p := self.position(m))}
 
     def balances(self) -> tuple[float, float, float]:
         """(사용 가능 원화, 사용 가능 이 종목 코인, 주문 대기 포함 원화)."""
@@ -333,13 +364,14 @@ class Trader:
         """prices = 보유 종목 시세 (계좌 자산 계산용). 보유 종목 시세를 모르면 매수하지 않는다."""
         with ORDER_LOCK:
             self._buy(now, reason, mark, dict(meta or {}), prices or {})
-        return self._await_fill(now)  # 잠금 밖에서 기다린다: 다른 종목 손절·긴급 정지가 막히지 않게
+        return self._await_fill(now) if self.pending() else None  # 부족분이 작아 주문을 안 냈으면 기다릴 것 없음  # 잠금 밖에서 기다린다: 다른 종목 손절·긴급 정지가 막히지 않게
 
     def _buy(self, now: datetime, reason: str, mark: tuple[str, str] | None, meta: dict,
              prices: dict[str, float]) -> None:
+        if self.market in LEGACY_MARKETS:
+            raise OrderBlocked(f"{self.market} 신규 매수 중단 종목 — 기존 보유분 정리만")
         self._guard()
-        if self.position():  # 종목당 슬롯 하나: 보유 중이면 추가 매수 없음
-            raise OrderBlocked(f"{self.market} 보유 중 — 추가 매수 안 함")
+        pos = self.position()  # 보유 중이면 목표 금액까지 부족분만 추가 매수 (종목당 슬롯 하나는 그대로)
         if self.any_pending():  # 다른 종목 주문 결과를 모르면 원화 잔고·계좌 자산이 확정되지 않는다
             raise OrderBlocked("다른 종목의 주문 결과 확인 대기 — 매수 보류")
         held = self.positions()
@@ -349,30 +381,38 @@ class Trader:
             raise OrderBlocked(f"드로다운 한도 -{self.cfg.drawdown_limit_pct:g}% 도달 — 신규 매수 중단 (고점 재설정 전까지)")
         krw, _, krw_total = self.balances()  # 주문 직전 잔고 재확인
         equity = krw_total + sum(p["quantity"] * prices[m] for m, p in held.items())
-        amount = buy_amount(self.cfg, krw, equity, meta.get("weight", 1.0))
-        if amount < (low := min_buy_krw(self.cfg)):  # 그보다 작으면 손절 때 최소 주문 미만이라 못 판다
+        held_value = pos["quantity"] * prices[self.market] if pos else 0.0
+        amount = buy_amount(self.cfg, krw, equity, meta.get("weight", 1.0), held_value)
+        low = min_buy_krw(self.cfg)
+        if pos and amount < low:  # 부족분이 작으면 안 산다 (잦은 소액 주문 방지). 이 봉에선 다시 판단 안 함
+            self._mark(mark)
+            return
+        if amount < low:  # 그보다 작으면 손절 때 최소 주문 미만이라 못 판다
             raise OrderBlocked(f"{self.market} 매수 가능 금액 {amount:,}원 < 손절 가능 최소 매수 {low:,}원")
         # 상한 재확인 (buy_amount가 지켜도 한 번 더: 이 줄이 마지막 방어선. 고정 모드는 자산 계산과 무관하게 상한/4)
-        if amount > krw * ALL_IN_RATIO or amount > slot_budget(self.cfg, equity) or (
-                self.cfg.budget_mode == "fixed" and amount > self.cfg.trade_budget_krw / len(MARKETS)):
-            raise OrderBlocked(f"{self.market} 매수 금액 {amount:,}원이 상한을 넘음")
+        # 추가 매수는 기존 평가액 + 매수 금액이 슬롯 예산을 넘지 않게
+        if amount > krw * ALL_IN_RATIO or amount + held_value > slot_budget(self.cfg, equity) or (
+                self.cfg.budget_mode == "fixed" and amount + held_value > self.cfg.trade_budget_krw / len(MARKETS)):
+            raise OrderBlocked(f"{self.market} 매수 금액 {amount:,}원(보유 {held_value:,.0f}원)이 상한을 넘음")
         body = {"market": self.market, "side": "bid", "ord_type": "price", "price": str(amount)}
-        self._send(body, reason, now, mark, meta | {"amount": amount, "equity": round(equity)})
+        extra = {"top_up": True, "held_value": round(held_value)} if pos else {}
+        self._send(body, reason, now, mark, meta | {"amount": amount, "equity": round(equity)} | extra)
 
     def sell(self, price: float, now: datetime, reason: str, mark: tuple[str, str] | None = None,
-             meta: dict | None = None) -> dict | None:
+             meta: dict | None = None, volume: float | None = None) -> dict | None:
+        """volume = 팔 수량 (None이면 봇 포지션 전량)."""
         with ORDER_LOCK:
-            self._sell(price, now, reason, mark, meta)
+            self._sell(price, now, reason, mark, meta, volume)
         return self._await_fill(now)
 
     def _sell(self, price: float, now: datetime, reason: str, mark: tuple[str, str] | None,
-              meta: dict | None = None) -> None:
+              meta: dict | None = None, qty: float | None = None) -> None:
         self._guard()
         pos = self.position()
         if not pos:
             raise OrderBlocked(f"{self.market} 보유 포지션 없음")
         _, coin, _ = self.balances()
-        volume = fmt_volume(min(pos["quantity"], coin))  # 봇이 산 수량까지만, 실제 잔고를 넘지 않게
+        volume = fmt_volume(min(pos["quantity"] if qty is None else qty, pos["quantity"], coin))  # 봇이 산 수량까지만, 실제 잔고를 넘지 않게
         if float(volume) * price < MIN_ORDER_KRW:
             self.sync_position()  # 직접 팔아 잔고가 없으면 유령 포지션을 정리
             self.drop_dust({self.market: price})  # 팔 수 없는 잔량이 이 종목 슬롯을 영원히 막지 않게
@@ -475,11 +515,19 @@ class Trader:
         elif order["side"] == "bid":
             detail["stop_price"] = price * (1 - self.cfg.stop_loss_pct / 100) if self.cfg.stop_loss_pct else None
         if order["side"] == "bid":
-            if pos:  # 정상 흐름에선 없음. 있으면 평단 합산
+            if pos:  # 부족분 추가 매수: 평단 합산. entered_at·부분 익절 기록은 그대로 (같은 포지션)
                 qty = pos["quantity"] + volume
-                avg = (pos["quantity"] * pos["avg_buy_price"] + funds) / qty
-                self.conn.execute("UPDATE positions SET quantity=?, avg_buy_price=? WHERE market=?", (qty, avg, self.market))
-            else:
+                avg = (pos["quantity"] * pos["avg_buy_price"] + volume * price) / qty
+                stop = pos["stop_price"]
+                if stop and "atr_dist" in detail and detail["atr_dist"] < avg:  # ATR 손절가도 새 평단 기준으로
+                    # 이 체결가로 새로 진입했을 때 손절가보다 높이지 않는다 (ATR이 줄었을 때 즉시 손절 방지)
+                    stop = min(max(avg - detail["atr_dist"], avg * (1 - MAX_STOP_PCT / 100)), detail["stop_price"])
+                self.conn.execute("UPDATE positions SET quantity=?, avg_buy_price=?, stop_price=? WHERE market=?",
+                                  (qty, avg, stop, self.market))
+                sl = self.cfg.stop_loss_pct  # 기록도 실제 적용 손절가 (stop_price()와 같은 규칙)
+                detail["stop_price"] = stop or (avg * (1 - sl / 100) if sl else None)
+            else:  # 새 포지션: 부분 익절 다시 적용 (entered_at이 같아도)
+                self.conn.execute("DELETE FROM settings WHERE key=?", (key(PARTIAL_TP_KEY, self.market),))
                 self.conn.execute("INSERT INTO positions(market, quantity, avg_buy_price, entered_at, stop_price) "
                                   "VALUES (?,?,?,?,?)", (self.market, volume, price, ts,
                                                          detail["stop_price"] if "atr_dist" in detail else None))
@@ -498,6 +546,37 @@ class Trader:
         self.conn.commit()
         self._log("info", f"체결 기록: {order['side']} {volume} @ {price:,.0f}원, 수수료 {fee:,.0f}원 ({reason})")
         return {"side": order["side"], "price": price, "volume": volume, "fee": fee, "reason": reason}
+
+    def partial_take_profit(self, pos: sqlite3.Row, price: float, now: datetime, ind: dict | None) -> str | None:
+        """보유 수량 × partial_tp_fraction 시장가 매도. 포지션(entered_at)당 한 번만 '시도'한다:
+        주문 전에 DB에 표시해 두므로 거절·응답 유실·재시작이 있어도 같은 포지션에서 두 번 나가지 않는다.
+        이미 시도했으면 None."""
+        cfg, mark = self.cfg, (PARTIAL_TP_KEY, pos["entered_at"])
+        with ORDER_LOCK:  # 표시 확인과 기록을 한 번에 (RLock — 아래 sell이 다시 잡아도 된다)
+            if db.get_setting(self.conn, key(PARTIAL_TP_KEY, self.market)) == mark[1]:
+                return None
+            self._mark(mark)
+        volume = pos["quantity"] * cfg.partial_tp_fraction
+        left_at_stop = (pos["quantity"] - volume) * (self.stop_price(pos) or price)
+        if volume * price < MIN_ORDER_KRW or left_at_stop < MIN_ORDER_KRW * 1.01:
+            # 소진 처리: 포지션이 작아 가격이 한참 더 올라야 가능 — 매 틱 재검사·로그 대신 이 포지션에선 건너뛴다
+            msg = (f"{self.market} {PARTIAL_TP_PREFIX} 건너뜀: 매도 {volume * price:,.0f}원 또는 남는 수량의 손절가 평가 "
+                   f"{left_at_stop:,.0f}원이 최소 주문 {MIN_ORDER_KRW:,}원 미만 — 이 포지션에선 다시 시도 안 함")
+            self._log("info", msg)
+            return msg
+        reason = (f"{PARTIAL_TP_PREFIX} +{cfg.partial_tp_pct:g}% 도달 {self.market} (매수가 {pos['avg_buy_price']:,.0f}원 → "
+                  f"현재가 {price:,.0f}원) — 보유 수량 {cfg.partial_tp_fraction:.0%} 시장가 매도, 나머지는 기존 규칙 유지")
+        meta = {"partial_tp": True, "partial_tp_pct": cfg.partial_tp_pct, "fraction": cfg.partial_tp_fraction,
+                "avg_buy_price": pos["avg_buy_price"]} | {k: (ind or {}).get(k) for k in ("close", "ma5", "ma5_prev")}
+        try:
+            self.sell(price, now, reason, meta=meta, volume=volume)
+        except OrderBlocked:  # 주문을 내기 전에 막힘(긴급 정지 등) → 시도 안 한 것으로 되돌린다
+            db.set_setting(self.conn, key(PARTIAL_TP_KEY, self.market), "")
+            raise
+        except OrderFailed:  # 거절: 표시를 남겨 무한 재시도하지 않는다 (나머지는 기존 규칙으로 관리)
+            self._log("warning", f"{self.market} {PARTIAL_TP_PREFIX} 주문 실패 — 이 포지션에선 다시 시도 안 함")
+            raise
+        return reason
 
     def drop_dust(self, prices: dict[str, float]) -> list[str]:
         """시세 기준 최소 주문(5,000원) 미만이라 팔 수 없는 봇 잔량을 관리에서 뺀다 (코인은 계좌에 그대로).
@@ -554,7 +633,9 @@ class Trader:
                           f"{pos['avg_buy_price']:,.0f}원 → 현재가 {price:,.0f}원)")
             if stop_ok:
                 try:
-                    self.sell(price, now, reason, meta={"stop_mode": self.cfg.stop_mode, "stop_price": stop})
+                    # 손절 후에도 진입 신호면 바로 재매수 (운영자 결정 2026-12-21): 매수 신호 기록을 지운다
+                    self.sell(price, now, reason, mark=(BUY_BAR_KEY, ""),
+                              meta={"stop_mode": self.cfg.stop_mode, "stop_price": stop})
                     done.append(reason)
                 except OrderBlocked as e:  # 팔 수 없어도(최소 금액 등) 한도 판단은 계속
                     done.append(f"손절 보류: {e}")
@@ -572,23 +653,62 @@ class Trader:
         if self.halted(now) or self.pending() or not strategy_ok:
             return done
 
+        if self.market in LEGACY_MARKETS:
+            # 정리 전용: SOL은 이득 구간(매수가 위) 오면 바로 전량 매도. 그 외 기존 청산 신호도 유지, 신규/추가 매수 없음
+            if pos and price > pos["avg_buy_price"]:
+                avg = pos["avg_buy_price"]
+                reason = f"{self.market} 정리 매도: 현재가 {price:,.0f}원 > 매수가 {avg:,.0f}원 — 전량 매도"
+                self.sell(price, now, reason, mark=(SELL_BAR_KEY, bar_ts))
+                done.append(reason)
+            elif pos and exit_ and db.get_setting(self.conn, key(SELL_BAR_KEY, self.market)) != bar_ts:
+                reason = f"{self.market} 종가 < {MA_PERIOD}일선 이탈 — 전량 매도 (정리 전용)"
+                self.sell(price, now, reason, mark=(SELL_BAR_KEY, bar_ts))
+                done.append(reason)
+            return done
+
         if pos and exit_ and db.get_setting(self.conn, key(SELL_BAR_KEY, self.market)) != bar_ts:
-            reason = f"{self.market} 이동평균 하향 돌파 ({MA_PARAMS["short"]}일선 < {MA_PARAMS["long"]}일선) — 전량 매도"
-            meta = {k: (ind or {}).get(k) for k in ("close", "ma_short", "ma_long")}
+            reason = f"{self.market} 종가 < {MA_PERIOD}일선 이탈 — 전량 매도"
+            meta = {k: (ind or {}).get(k) for k in ("close", "ma5", "ma5_prev")}
             self.sell(price, now, reason, mark=(SELL_BAR_KEY, bar_ts), meta=meta)
             done.append(reason)
+        elif (pos and self.cfg.partial_tp and price * 100 >= pos["avg_buy_price"] * (100 + self.cfg.partial_tp_pct)
+              and (msg := self.partial_take_profit(pos, price, now, ind))):
+            done.append(msg)
         elif not pos and entry and db.get_setting(self.conn, key(BUY_BAR_KEY, self.market)) != bar_ts:
             skip, meta = self.buy_plan(ind)
             if skip:  # 이 봉 신호는 쓴 것으로 기록: 같은 필터 로그를 초마다 남기지 않게
                 self._mark((BUY_BAR_KEY, bar_ts))
                 self._log("info", skip)
                 return done + [skip]
-            reason = f"{self.market} 이동평균 상향 돌파 ({MA_PARAMS["short"]}일선 > {MA_PARAMS["long"]}일선) — 시장가 매수"
-            if meta["weight"] < 1:
-                reason += f" (변동성 비중 {meta['weight'] * 100:.0f}%)"
+            reason = f"{self.market} 종가 > {MA_PERIOD}일선·{MA_PERIOD}일선 상승 — 시장가 매수"
+            if (vw := meta["weight"] * (2 if meta.get("regime") == "down" else 1)) < 1:
+                reason += f" (변동성 비중 {vw * 100:.0f}%)"
+            reason += self._regime_note(meta)
             self.buy(now, reason, mark=(BUY_BAR_KEY, bar_ts), meta=meta, prices=prices)
+            self._regime_warn(meta)
             done.append(reason)
+        elif (pos and entry and db.get_setting(self.conn, key(TOPUP_BAR_KEY, self.market)) != bar_ts
+              # 부분 익절한 포지션은 채우지 않는다: 판 몫을 다시 사게 된다
+              and db.get_setting(self.conn, key(PARTIAL_TP_KEY, self.market)) != pos["entered_at"]):
+            skip, meta = self.buy_plan(ind)
+            if skip:
+                self._mark((TOPUP_BAR_KEY, bar_ts))
+                return done
+            reason = f"{self.market} 매수 신호 유지·목표 금액 미달 — 부족분 시장가 추가 매수" + self._regime_note(meta)
+            if self.buy(now, reason, mark=(TOPUP_BAR_KEY, bar_ts), meta=meta, prices=prices) or self.pending():
+                self._regime_warn(meta)
+                done.append(reason)
         return done
+
+    def _regime_note(self, meta: dict) -> str:
+        if meta.get("regime") == "down":
+            return f" (하락장 BTC<{REGIME_MA}일선: 목표 절반)"
+        return " (하락장 판단 불가: 전액 목표)" if meta.get("regime") == "unknown" else ""
+
+    def _regime_warn(self, meta: dict) -> None:
+        """주문이 실제로 나간 뒤에만 기록 (매수 보류 재시도마다 쌓이지 않게)."""
+        if meta.get("regime") == "unknown":
+            self._log("warning", f"{self.market} 하락장 판단 불가 (BTC {REGIME_MA}일선 데이터 부족·조회 실패) — 전액 목표로 매수")
 
     def _log(self, level: str, msg: str) -> None:
         db.add_log(self.conn, level, f"[실거래] {msg}")

@@ -14,9 +14,13 @@ type Config = {
   trend_filter: boolean
   drawdown_guard: boolean
   drawdown_limit_pct: number
+  partial_tp: boolean
+  partial_tp_pct: number
+  partial_tp_fraction: number
+  regime_half: boolean
 }
 // 매매 근거 (백엔드 trades.detail)
-type Detail = Partial<{ close: number | null; ma_short: number | null; ma_long: number | null; ma200: number | null; vol20: number | null; atr14: number | null; weight: number; amount: number; stop_mode: string; stop_price: number | null }>
+type Detail = Partial<{ close: number | null; ma5: number | null; ma5_prev: number | null; ma200: number | null; vol20: number | null; atr14: number | null; weight: number; amount: number; stop_mode: string; stop_price: number | null }>
 type Position = { quantity: number; avg_buy_price: number; entered_at: string; current_price: number | null; stop_price: number; unrealized_pnl: number | null }
 type Market = {
   market: string
@@ -44,7 +48,7 @@ type Status = {
   orders: Order[]
   logs: { created_at: string; level: string; message: string }[]
   confirm_phrase: string
-  rules: { markets: string[]; unit: string; ma: { short: number; long: number } }
+  rules: { markets: string[]; unit: string; ma: number }
 }
 
 const REFRESH_MS = 3_000
@@ -67,13 +71,17 @@ async function call(path: string, method = 'GET', body?: unknown): Promise<Statu
 
 const budgetText = (c: Config) => (c.budget_mode === 'all' ? '계좌 자산 ÷ 종목 수' : `고정 ${won(c.trade_budget_krw)} ÷ 종목 수`)
 const ruleText = (s: Status) =>
-  `일봉 ${s.rules.ma.short}/${s.rules.ma.long} 이동평균 교차 · ${s.rules.markets.length} 종목 분산 동시 보유 · 종목당 계좌 자산의 1/${s.rules.markets.length}${s.config.vol_sizing ? ' × 변동성 비중' : ''}`
+  `일봉 종가>${s.rules.ma}일선·${s.rules.ma}일선 상승 진입, ${s.rules.ma}일선 이탈 청산 · ${s.rules.markets.length}종목 분산 동시 보유 · 종목당 계좌 자산의 1/${s.rules.markets.length}${s.config.vol_sizing ? ' × 변동성 비중' : ''}`
+// 0.333… → '1/3', 1/n이 아니면 '%'
+const fracText = (f: number) => (Math.abs(1 / f - Math.round(1 / f)) < 1e-6 ? `1/${Math.round(1 / f)}` : `${Math.round(f * 100)}%`)
 const optionsText = (c: Config) =>
   [
     c.vol_sizing && `변동성 비중(목표 ${c.target_vol_pct}%, 하한 ${c.min_weight_pct}%)`,
     c.stop_mode === 'atr' && `ATR ${c.atr_mult}× 손절`,
     c.trend_filter && 'MA200 추세 필터',
     c.drawdown_guard && `드로다운 -${c.drawdown_limit_pct}% 매수 중단`,
+    c.partial_tp && `부분 익절 +${c.partial_tp_pct}%·${fracText(c.partial_tp_fraction)}`,
+    c.regime_half && '하락장(BTC<20일선) 진입 절반',
   ]
     .filter(Boolean)
     .join(' · ')
@@ -82,8 +90,8 @@ const detailText = (d: Detail | null) => {
   if (!d) return ''
   const n = (v: number | null | undefined, f: (x: number) => string) => (v == null ? null : f(v))
   return [
-    n(d.ma_short, (v) => `단기선 ${price(v)}`),
-    n(d.ma_long, (v) => `장기선 ${price(v)}`),
+    n(d.ma5, (v) => `5일선 ${price(v)}`),
+    n(d.ma5_prev, (v) => `전전일 5일선 ${price(v)}`),
     n(d.ma200, (v) => `MA200 ${price(v)}`),
     n(d.vol20, (v) => `변동성 ${v.toFixed(0)}%`),
     n(d.weight, (v) => `비중 ${(v * 100).toFixed(0)}%`),
@@ -99,6 +107,8 @@ export default function LivePanel() {
   const [s, setS] = useState<Status | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [ordersOpen, setOrdersOpen] = useState(true)
+  const [logsOpen, setLogsOpen] = useState(true)
 
   const load = useCallback(() => {
     call('/api/live/status')
@@ -164,6 +174,17 @@ export default function LivePanel() {
             )}
             {/* 긴급 정지는 확인 없이 즉시 */}
             <button className="danger" onClick={() => run(() => call('/api/live/kill', 'POST'))} disabled={busy || s.killed}>긴급 정지</button>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={s.config.partial_tp}
+              className={`switch${s.config.partial_tp ? ' on' : ''}`}
+              onClick={() => run(() => call('/api/live/config', 'PUT', { partial_tp: !s.config.partial_tp }))}
+              disabled={busy}
+            >
+              <span className="knob" aria-hidden="true" />
+              부분 익절 +{s.config.partial_tp_pct}% 시 {fracText(s.config.partial_tp_fraction)} 매도 · {s.config.partial_tp ? '켜짐' : '꺼짐'}
+            </button>
             <span className="note">{ruleText(s)} · 운용 자금 {budgetText(s.config)} · 손절 {stopText(s.config)} · 일일 한도 -{s.config.daily_loss_limit_pct}%
               {optionsText(s.config) && ` · ${optionsText(s.config)}`}
             </span>
@@ -218,8 +239,13 @@ export default function LivePanel() {
             </tbody>
           </table>
 
-          <h3>최근 주문 (체결 기록)</h3>
-          {s.orders.length === 0 ? (
+          <h3>
+            최근 주문 (체결 기록){' '}
+            <button type="button" aria-expanded={ordersOpen} aria-label={ordersOpen ? '최근 주문 접기' : '최근 주문 펼치기'} onClick={() => setOrdersOpen((v) => !v)}>
+              {ordersOpen ? '▲' : '▼'}
+            </button>
+          </h3>
+          {!ordersOpen ? null : s.orders.length === 0 ? (
             <p>아직 주문이 없습니다.</p>
           ) : (
             <table>
@@ -255,16 +281,34 @@ export default function LivePanel() {
           )}
 
           {s.logs.length > 0 && (
-            <details>
-              <summary>엔진 기록 ({s.logs.length})</summary>
-              <ul className="logs">
-                {s.logs.map((l, i) => (
-                  <li key={i} className={l.level === 'error' ? 'error' : ''}>
-                    {when(l.created_at)} · {l.message.replace('[실거래] ', '')}
-                  </li>
-                ))}
-              </ul>
-            </details>
+            <>
+              <h3>
+                엔진 기록 ({s.logs.length}){' '}
+                <button type="button" aria-expanded={logsOpen} aria-label={logsOpen ? '엔진 기록 접기' : '엔진 기록 펼치기'} onClick={() => setLogsOpen((v) => !v)}>
+                  {logsOpen ? '▲' : '▼'}
+                </button>
+              </h3>
+              {logsOpen && (
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">시각</th>
+                      <th scope="col">수준</th>
+                      <th scope="col">내용</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {s.logs.map((l, i) => (
+                      <tr key={i} className={l.level === 'error' ? 'error' : ''}>
+                        <th scope="row">{when(l.created_at)}</th>
+                        <td>{l.level}</td>
+                        <td className="reason">{l.message.replace('[실거래] ', '')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </>
           )}
         </>
       )}
@@ -304,8 +348,8 @@ function ConfigForm({ cfg, disabled, onSave }: { cfg: Config; disabled: boolean;
         <label>
           운용 자금
           <select value={c.budget_mode} onChange={(e) => setC({ ...c, budget_mode: e.target.value as Config['budget_mode'] })}>
-            <option value="all">계좌 자산 전체 (종목당 1/4)</option>
-            <option value="fixed">고정 금액 상한 (종목당 1/4)</option>
+            <option value="all">계좌 자산 전체 (종목당 1/2)</option>
+            <option value="fixed">고정 금액 상한 (종목당 1/2)</option>
           </select>
         </label>
         {c.budget_mode === 'fixed' && (
@@ -355,6 +399,12 @@ function ConfigForm({ cfg, disabled, onSave }: { cfg: Config; disabled: boolean;
         </label>
         <label>
           <input type="checkbox" checked={c.drawdown_guard} onChange={(e) => setC({ ...c, drawdown_guard: e.target.checked })} /> 드로다운 매수 중단
+        </label>
+        <label>
+          <input type="checkbox" checked={c.partial_tp} onChange={(e) => setC({ ...c, partial_tp: e.target.checked })} /> 부분 익절 (+{c.partial_tp_pct}% 시 {fracText(c.partial_tp_fraction)} 매도, 1회)
+        </label>
+        <label>
+          <input type="checkbox" checked={c.regime_half} onChange={(e) => setC({ ...c, regime_half: e.target.checked })} /> 하락장(BTC&lt;20일선) 진입 절반
         </label>
         {c.drawdown_guard && (
           <label>

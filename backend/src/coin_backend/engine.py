@@ -28,7 +28,7 @@ STOP_RETRY = timedelta(seconds=3)  # 손절 주문 실패 후 재시도 (손절�
 SYNC_EVERY = timedelta(seconds=60)  # 봇 포지션을 실제 잔고와 맞추는 주기 (직접 매도 대비)
 CRASH_RETRY_SEC = 5  # 예기치 못한 오류 후 루프 재시작 (손절 감시가 멈춰 있지 않게)
 STEP = candles.UNITS[live.UNIT][1]
-WARMUP = max(live.MA_PARAMS["long"], TREND_MA) + 7  # MA200 추세 필터까지 계산할 수 있게
+WARMUP = max(live.MA_PERIOD, TREND_MA) + 7  # MA200 추세 필터까지 계산할 수 있게
 log = logging.getLogger(__name__)
 
 
@@ -73,7 +73,7 @@ class Engine:
         self.task: asyncio.Task | None = None
         self.status = self._fresh_status()
         # 종목별 화면 상태: last_price, last_tick_at, signal {"bar","entry","exit"}, note, error
-        self.markets: dict[str, dict] = {m: self._fresh_market() for m in live.MARKETS}
+        self.markets: dict[str, dict] = {m: self._fresh_market() for m in live.ALL_MARKETS}
         self.last_events: list[str] = []
 
     @staticmethod
@@ -100,7 +100,7 @@ class Engine:
                     raise EngineError("실거래가 활성화되지 않았습니다")
                 if not upbit.has_keys():
                     raise EngineError("업비트 API 키가 없습니다 (.env)")
-                for m in live.MARKETS:
+                for m in live.ALL_MARKETS:
                     tm = live.Trader(conn, self.broker, market=m)
                     tm.reconcile()
                     tm.sync_position()
@@ -135,10 +135,10 @@ class Engine:
         never = datetime.min.replace(tzinfo=UTC)
         # 종목별 루프 상태: 봉·캔들 캐시·재시도 시각이 서로 섞이지 않게 (한 종목 실패가 다른 종목을 막지 않는다)
         loop = {m: {"bar": None, "completed": None, "next_candle": never, "next_order": never, "next_stop": never,
-                    "next_sync": never, "last": 0.0, "ind": None} for m in live.MARKETS}
+                    "next_sync": never, "last": 0.0, "ind": None} for m in live.ALL_MARKETS}
         prices: dict[str, float] = {}
         try:
-            async for market, price in self.feed(live.MARKETS, self.status):
+            async for market, price in self.feed(live.ALL_MARKETS, self.status):
                 st, view = loop.get(market), self.markets.get(market)
                 if st is None or clock.monotonic() - st["last"] < TICK_INTERVAL:
                     continue
@@ -147,16 +147,11 @@ class Engine:
                 prices[market] = price
                 view["last_price"], view["last_tick_at"] = price, now.isoformat()
                 cur = candles.floor_time(now, STEP)
-                if cur != st["bar"]:
-                    st["completed"], st["ind"], st["bar"] = None, None, cur
-                if st["completed"] is None and now >= st["next_candle"]:
-                    try:
-                        st["completed"] = await asyncio.to_thread(self.candle_loader, market, cur)
-                        st["ind"] = live.indicators(st["completed"])
-                        view["error"] = None
-                    except Exception as e:  # 어떤 오류든 손절 감시는 멈추지 않는다
-                        st["next_candle"] = now + CANDLE_RETRY
-                        view["error"] = f"캔들 조회 실패, 전략 판단 보류 (손절은 계속 감시): {e}"
+                # 하락장 판단용 BTC 일봉을 먼저: 다른 종목이 BTC 틱보다 먼저 와도 같은 봉 기준으로 판단한다
+                for m in dict.fromkeys((live.REGIME_MARKET, market)):
+                    await self._ensure_candles(m, loop[m], self.markets[m], cur, now)
+                btc = loop[live.REGIME_MARKET]["ind"] or {}
+                ind = st["ind"] and st["ind"] | {"btc_close": btc.get("close"), "btc_ma20": btc.get("ma20")}
                 entry = exit_ = False
                 bar_ts = cur.strftime(candles.TS_FMT)
                 if st["completed"] is not None:
@@ -169,7 +164,7 @@ class Engine:
                     # 직전 실패 뒤에는 잠시 쉰다 (같은 거절을 초마다 반복하지 않게). 손절과 전략 대기는 따로
                     events = await asyncio.to_thread(self._tick, market, price, now, entry, exit_, bar_ts,
                                                      now >= st["next_stop"], now >= st["next_order"], sync,
-                                                     dict(prices), st["ind"])
+                                                     dict(prices), ind)
                     view["note"] = events[0] if events else None
                     self.last_events = (events + self.last_events)[:10] if events else self.last_events
                 except live.OrderBlocked as e:
@@ -191,6 +186,19 @@ class Engine:
                 log.exception("엔진 오류 기록 실패")
         finally:
             self.status["connected"] = False
+
+    async def _ensure_candles(self, market: str, st: dict, view: dict, cur: datetime, now: datetime) -> None:
+        """market의 cur 봉 이전 완성 일봉·지표를 st에 채운다 (봉이 바뀌면 새로). 실패하면 CANDLE_RETRY 뒤 재시도."""
+        if cur != st["bar"]:
+            st["completed"], st["ind"], st["bar"] = None, None, cur
+        if st["completed"] is None and now >= st["next_candle"]:
+            try:
+                st["completed"] = await asyncio.to_thread(self.candle_loader, market, cur)
+                st["ind"] = live.indicators(st["completed"])
+                view["error"] = None
+            except Exception as e:  # 어떤 오류든 손절 감시는 멈추지 않는다
+                st["next_candle"] = now + CANDLE_RETRY
+                view["error"] = f"캔들 조회 실패, 전략 판단 보류 (손절은 계속 감시): {e}"
 
     def _tick(self, market: str, price: float, now: datetime, entry: bool, exit_: bool, bar_ts: str,
               stop_ok: bool, strategy_ok: bool, sync: bool, prices: dict[str, float],

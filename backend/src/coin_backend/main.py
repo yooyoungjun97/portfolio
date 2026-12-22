@@ -325,6 +325,10 @@ class LiveConfigUpdate(BaseModel):
     trend_filter: bool | None = None
     drawdown_guard: bool | None = None
     drawdown_limit_pct: float | None = Field(None, ge=2, le=50)
+    partial_tp: bool | None = None
+    partial_tp_pct: float | None = Field(None, ge=1, le=100)
+    partial_tp_fraction: float | None = Field(None, gt=0, lt=1)  # 1 이상이면 전량 매도라 부분 익절이 아니다
+    regime_half: bool | None = None
 
 
 @app.get("/api/live/status")
@@ -334,7 +338,7 @@ async def live_status():
             t = live.Trader(conn)
             now = datetime.now(UTC)
             markets = []
-            for m in live.MARKETS:
+            for m in live.ALL_MARKETS:
                 tm, view = live.Trader(conn, market=m), engine.markets[m]
                 pos, price = tm.position(), view["last_price"]
                 markets.append({
@@ -365,7 +369,7 @@ async def live_status():
                 "reconnects": engine.status["reconnects"],
                 "error": engine.status["error"] or engine.status["ws_error"],
                 "markets": markets,
-                "rules": {"markets": list(live.MARKETS), "unit": live.UNIT, "ma": live.MA_PARAMS},
+                "rules": {"markets": list(live.MARKETS), "unit": live.UNIT, "ma": live.MA_PERIOD},
                 "config": asdict(t.cfg),
                 "orders": [dict(r) | {"detail": json.loads(r["detail"]) if r["detail"] else None} for r in orders],
                 "logs": [dict(r) for r in logs],
@@ -416,7 +420,7 @@ async def live_kill():
 
     def record_inflight():  # 멈추기 직전 보낸 주문이 있었다면 결과만 기록 (주문 아님)
         with closing(db.connect()) as conn:
-            for m in live.MARKETS:  # 한 종목 조회 실패가 다른 종목 기록을 막지 않게
+            for m in live.ALL_MARKETS:  # 한 종목 조회 실패가 다른 종목 기록을 막지 않게
                 try:
                     live.Trader(conn, market=m).reconcile()
                 except (httpx.HTTPError, RuntimeError) as e:
@@ -437,11 +441,13 @@ async def live_kill_release(req: Confirm):
 
 @app.put("/api/live/config")
 async def live_config(req: LiveConfigUpdate):
-    if engine.running:
+    changes = req.model_dump(exclude_none=True)
+    # 부분 익절 on/off만은 실행 중에도 허용: 엔진이 평가마다 load_config로 다시 읽는다
+    if engine.running and changes.keys() != {"partial_tp"}:
         raise HTTPException(409, "실거래를 끈 뒤 설정을 바꾸세요")
     with closing(db.connect()) as conn:
         old = live.load_config(conn)
-        cfg = replace(old, **req.model_dump(exclude_none=True))
+        cfg = replace(old, **changes)
         live.save_config(conn, cfg)
         if cfg.drawdown_guard and not old.drawdown_guard:  # 새로 켜면 예전 고점이 아니라 지금부터 잰다
             db.set_setting(conn, live.DRAWDOWN_KEY, "")

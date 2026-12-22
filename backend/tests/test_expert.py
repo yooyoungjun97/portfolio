@@ -70,29 +70,29 @@ def test_run_with_size_and_atr_stop():
 
 # ---- 실거래: 변동성 비중 · 추세 필터 · ATR 손절 · 근거 기록 ----
 
-IND = {"close": 100_000_000.0, "ma_short": 101e6, "ma_long": 99e6, "ma200": 80e6, "vol20": 80.0, "atr14": 2e6}
+IND = {"close": 100_000_000.0, "ma5": 101e6, "ma5_prev": 99e6, "ma200": 80e6, "vol20": 80.0, "atr14": 2e6}
 
 
 def test_buy_amount_weight_never_exceeds_caps():
-    assert live.buy_amount(live.Config(), 1_000_000, 1_000_000, 0.5) == 125_000
-    assert live.buy_amount(live.Config(), 1_000_000, 1_000_000, 1.7) == 250_000  # 1 초과 비중도 슬롯(1/4)까지
-    assert live.buy_amount(live.Config(budget_mode="fixed", trade_budget_krw=50_000), 10_000_000, 10_000_000, 0.5) == 6_250
+    assert live.buy_amount(live.Config(), 1_000_000, 1_000_000, 0.5) == 250_000
+    assert live.buy_amount(live.Config(), 1_000_000, 1_000_000, 1.7) == 500_000  # 1 초과 비중도 슬롯(1/2)까지
+    assert live.buy_amount(live.Config(budget_mode="fixed", trade_budget_krw=50_000), 10_000_000, 10_000_000, 0.5) == 12_500
 
 
 def test_vol_sizing_buy_records_detail(conn):
     b = FakeBroker(krw=1_000_000)
     acts = trader(conn, b, vol_sizing=True, target_vol_pct=40).on_tick(b.price, T0, True, False, BAR, ind=IND)
     assert "변동성 비중 50%" in acts[0]
-    assert b.orders[0]["price"] == "125000"  # 자산 1/4 × 50%
+    assert b.orders[0]["price"] == "250000"  # 자산 1/2 × 50%
     d = json.loads(trades(conn)[0]["detail"])
-    assert d["weight"] == 0.5 and d["amount"] == 125_000 and d["ma_short"] == 101e6 and d["vol20"] == 80.0
+    assert d["weight"] == 0.5 and d["amount"] == 250_000 and d["ma5"] == 101e6 and d["vol20"] == 80.0
     assert d["stop_mode"] == "fixed" and d["stop_price"] == pytest.approx(b.price * 0.97)
 
 
 def test_default_config_quarter_buy_with_detail(conn):
     b = FakeBroker(krw=1_000_000)
     trader(conn, b).on_tick(b.price, T0, True, False, BAR, ind=IND)
-    assert b.orders[0]["price"] == "250000"  # 옵션 기본 꺼짐 → 비중 100% = 자산의 1/4
+    assert b.orders[0]["price"] == "500000"  # 옵션 기본 꺼짐 → 비중 100% = 자산의 1/2
     assert json.loads(trades(conn)[0]["detail"])["weight"] == 1.0
 
 
@@ -137,8 +137,8 @@ def test_strategy_sell_records_ma(conn):
     t = trader(conn, b)
     t.on_tick(b.price, T0, True, False, BAR, ind=IND)
     t.on_tick(b.price, T0 + timedelta(days=1), False, True, "2030-01-16T00:00:00",
-              ind=IND | {"ma_short": 98e6})
-    assert json.loads(trades(conn)[-1]["detail"]) == {"close": 1e8, "ma_short": 98e6, "ma_long": 99e6}
+              ind=IND | {"ma5": 98e6})
+    assert json.loads(trades(conn)[-1]["detail"]) == {"close": 1e8, "ma5": 98e6, "ma5_prev": 99e6}
 
 
 # ---- 드로다운 킬스위치 ----

@@ -39,12 +39,13 @@ METHODS = {
 }
 
 
-def prep(cs, b):
+def prep(cs, b, sig=None):
+    """sig(c) -> (entry, exit_): 신호 함수 교체용 (없으면 MA 교차)."""
     out = {}
     for m, c in cs.items():
         c = [x for x in c if x.ts < b]
         closes = [x.close for x in c]
-        entry, exit_, _ = signals("ma_cross", c, MA)
+        entry, exit_ = sig(c) if sig else signals("ma_cross", c, MA)[:2]
         entry, size, _ = enhance(c, entry, **ENH)
         s5, s20, vol = sma(closes, MA["short"]), sma(closes, MA["long"]), daily_vol(closes)
         out[m] = {}
@@ -60,8 +61,8 @@ def prep(cs, b):
     return out
 
 
-def sim(cs: dict, a: str, b: str, method: str, initial: float = 1_000_000, dd: float = DD) -> dict:
-    bars = prep(cs, b)
+def sim(cs: dict, a: str, b: str, method: str, initial: float = 1_000_000, dd: float = DD, sig=None) -> dict:
+    bars = prep(cs, b, sig)
     days = sorted(t for t in set.intersection(*(set(v) for v in bars.values())) if t >= a)
     slip, sl = SLIP / 100, SL / 100
     cash, pos = initial, {}  # pos[m] = {"qty", "cost", "stop"}

@@ -28,7 +28,9 @@ h2 { font-size: 1.1rem; margin: 32px 0 12px; }
 .down { color: var(--down) !important; }
 
 table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 3px rgb(0 0 0 / 0.08); }
-th, td { padding: 12px 16px; text-align: right; border-bottom: 1px solid #eceef1; font-variant-numeric: tabular-nums; }
+th, td { padding: 12px 16px; text-align: right; border-bottom: 1px solid #eceef1; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+/* anywhere: 긴 텍스트가 표의 최소 너비를 키우지 않게 해 모든 표가 컨테이너 너비(100%)로 같아짐 */
+@media (max-width: 640px) { th, td { padding: 8px 6px; font-size: 0.8rem; } }
 th:first-child { text-align: left; }
 thead th { background: #fafbfc; color: #5b6270; font-weight: 600; font-size: 0.9rem; }
 tbody tr:last-child > * { border-bottom: none; }
@@ -75,6 +77,14 @@ summary { cursor: pointer; font-weight: 600; margin-bottom: 12px; }
 .controls button { font: inherit; font-weight: 600; padding: 8px 20px; border-radius: 8px; border: 1px solid #1a1d24; background: #1a1d24; color: #fff; cursor: pointer; }
 .controls button:disabled { opacity: 0.4; cursor: not-allowed; }
 .controls button.danger { background: var(--up); border-color: var(--up); }
+/* 부분 익절 토글: 꺼짐 = 흰 바탕·회색 트랙, 켜짐 = 진한 바탕·흰 트랙(노브 오른쪽) */
+.controls button.switch { display: inline-flex; align-items: center; gap: 10px; padding: 8px 16px 8px 10px; background: #fff; color: #5b6270; border-color: #c9ced6; }
+.controls button.switch.on { background: #1a1d24; color: #fff; border-color: #1a1d24; }
+.switch .knob { position: relative; width: 34px; height: 20px; border-radius: 10px; background: #c9ced6; transition: background 0.15s; flex: none; }
+.switch .knob::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 0.15s; }
+.switch.on .knob { background: #fff; }
+.switch.on .knob::after { background: #1a1d24; transform: translateX(14px); }
+.controls button.switch:focus-visible { outline: 2px solid var(--down); outline-offset: 2px; }
 .live-config { margin-top: 16px; }
 .live-config button { font: inherit; font-weight: 600; padding: 7px 18px; border: none; border-radius: 8px; background: #1a1d24; color: #fff; cursor: pointer; }
 .live-config button:disabled { opacity: 0.4; cursor: not-allowed; }
