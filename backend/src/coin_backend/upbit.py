@@ -4,6 +4,7 @@
 
 import hashlib
 import os
+import time
 import uuid
 from urllib.parse import unquote, urlencode
 
@@ -13,16 +14,37 @@ import jwt
 BASE_URL = "https://api.upbit.com/v1"
 _client = httpx.Client(base_url=BASE_URL, timeout=5.0)
 _krw_markets: set[str] | None = None
+THROTTLED = (418, 429)  # 429 = 요청 수 제한 초과, 418 = 제한을 계속 넘겨 일시 차단
+THROTTLE_WAIT_MAX = 2.0  # 429 재시도 전 최대 대기(초). 길면 호출한 틱 루프 전체가 멈춘다
 
 
 def has_keys() -> bool:
     return bool(os.getenv("UPBIT_ACCESS_KEY") and os.getenv("UPBIT_SECRET_KEY"))
 
 
-def _get(path: str, params: dict | None = None, headers: dict | None = None):
-    r = _client.get(path, params=params, headers=headers)
+def throttle_wait(r: httpx.Response) -> float | None:
+    """요청 수 제한 응답(429/418)이면 기다릴 초 (Retry-After, 없으면 1초). 아니면 None."""
+    if r.status_code not in THROTTLED:
+        return None
+    try:
+        return max(float(r.headers.get("Retry-After", 1)), 0.0)
+    except ValueError:
+        return 1.0
+
+
+def _send(call):
+    """429면 Retry-After만큼(최대 THROTTLE_WAIT_MAX) 쉬고 한 번만 다시 보낸다. 418(차단)은 바로 올린다.
+    call은 시도마다 인증 헤더를 새로 만든다 (nonce 재사용 불가). 429 주문은 생성되지 않으므로 같은 identifier로 재전송해도 안전."""
+    r = call()
+    if r.status_code == 429:
+        time.sleep(min(throttle_wait(r), THROTTLE_WAIT_MAX))
+        r = call()
     r.raise_for_status()
     return r.json()
+
+
+def _get(path: str, params: dict | None = None, auth: bool = False):
+    return _send(lambda: _client.get(path, params=params, headers=_auth(params) if auth else None))
 
 
 def krw_markets() -> set[str]:
@@ -62,13 +84,11 @@ def _auth(params: dict | None = None) -> dict:
 
 def get_balances() -> list[dict]:
     """잔고 조회. .env에 키가 있을 때만 호출 가능."""
-    return _get("/accounts", headers=_auth())
+    return _get("/accounts", auth=True)
 
 
 def _post(path: str, body: dict):
-    r = _client.post(path, json=body, headers=_auth(body))
-    r.raise_for_status()
-    return r.json()
+    return _send(lambda: _client.post(path, json=body, headers=_auth(body)))
 
 
 def test_order(body: dict) -> dict:
@@ -85,7 +105,7 @@ def create_order(body: dict) -> dict:
 def get_order(uuid_: str | None = None, identifier: str | None = None) -> dict:
     """단건 주문 조회 (GET /v1/order). uuid 또는 identifier."""
     params = {"uuid": uuid_} if uuid_ else {"identifier": identifier}
-    return _get("/order", params, _auth(params))
+    return _get("/order", params, auth=True)
 
 
 def error_message(e: Exception) -> str:

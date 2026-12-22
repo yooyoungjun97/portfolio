@@ -57,17 +57,35 @@ log = logging.getLogger(__name__)
 engine = Engine()
 
 
+BOOT_RETRY_SEC = (5, 60)  # 자동 재개가 업비트 조회 실패로 막히면 5초부터 60초까지 늘려 가며 재시도
+
+
+async def _resume_engine() -> None:
+    """재시작 복원: 실거래가 켜져 있었고 킬 스위치가 꺼져 있으면 엔진을 다시 켠다 (포지션·설정은 DB에 있다).
+    업비트 점검·네트워크·429로 실패하면 보유 포지션 손절 감시가 멈춘 상태이므로 될 때까지 재시도한다.
+    꺼짐·긴급 정지·키 없음은 재시도하지 않는다 (start()가 매번 다시 확인하므로 도중에 꺼도 멈춘다)."""
+    delay = BOOT_RETRY_SEC[0]
+    while True:
+        try:
+            await engine.start()
+            log.warning("실거래 엔진 자동 재개")
+            return
+        except EngineError as e:
+            if not isinstance(e.__cause__, httpx.HTTPError):
+                log.info("실거래 엔진 시작 안 함: %s", e)
+                return
+            engine.status["error"] = f"자동 재개 실패, {delay}초 후 재시도 (손절 감시 멈춤): {e}"
+            log.error(engine.status["error"])
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, BOOT_RETRY_SEC[1])
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    task = asyncio.create_task(_snapshot_loop())
-    # 재시작 복원: 실거래가 켜져 있었고 킬 스위치가 꺼져 있으면 엔진을 다시 켠다 (포지션·설정은 DB에 있다)
-    try:
-        await engine.start()
-        log.warning("실거래 엔진 자동 재개")
-    except EngineError as e:
-        log.info("실거래 엔진 시작 안 함: %s", e)
+    tasks = [asyncio.create_task(_snapshot_loop()), asyncio.create_task(_resume_engine())]
     yield
-    task.cancel()
+    for task in tasks:
+        task.cancel()
     await engine.stop()
 
 

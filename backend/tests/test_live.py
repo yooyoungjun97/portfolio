@@ -325,7 +325,7 @@ def test_unknown_order_not_cleared_on_early_404(conn):
     t = trader(conn, b)
     sent = T0.isoformat()
     db.set_setting(conn, pending_key(), json.dumps(
-        {"identifier": "lost", "side": "ask", "reason": "손절", "body": {}, "sent_at": sent, "post": "unknown",
+        {"identifier": "lost", "side": "ask", "reason": "전략 매도", "body": {}, "sent_at": sent, "post": "unknown",
          "uuid": None}))
     t.reconcile(T0 + timedelta(seconds=30))
     assert t.pending() is not None  # 조회 지연일 수 있다 → 새 주문 금지 유지
@@ -1061,3 +1061,159 @@ def test_engine_uses_btc_regime_even_if_other_market_ticks_first(tmp_db, loader,
 
     asyncio.run(go())
     assert [(o["market"], o["price"]) for o in b.orders] == [("KRW-ETH", amount)]
+
+
+# ---- 리뷰 지적 보강: 결과 확인 대기·요청 수 제한·부팅 재개 ----
+
+def set_pending(conn, identifier, side="ask", reason="전략 매도", post="unknown", uuid_=None):
+    db.set_setting(conn, pending_key(), json.dumps(
+        {"identifier": identifier, "side": side, "reason": reason, "body": {}, "sent_at": T0.isoformat(),
+         "post": post, "uuid": uuid_}))
+
+
+def error_logs(conn, like):
+    return conn.execute("SELECT COUNT(*) FROM logs WHERE level='error' AND message LIKE ?", (f"%{like}%",)).fetchone()[0]
+
+
+def test_stop_loss_unknown_order_has_short_grace(conn):
+    t = trader(conn, FakeBroker())
+    set_pending(conn, "lost-stop", reason="손절 -3% 도달 KRW-BTC")
+    t.reconcile(T0 + timedelta(seconds=30))
+    assert t.pending() is not None
+    t.reconcile(T0 + timedelta(seconds=live.STOP_UNKNOWN_GRACE_SEC + 1))
+    assert t.pending() is None  # 300초가 아니라 60초 뒤 해제 → 손절이 다시 가능
+
+
+def test_accepted_but_404_order_is_cleared_after_long_grace(conn):
+    t = trader(conn, FakeBroker())
+    set_pending(conn, "acc-404", post="accepted", uuid_="gone")
+    t.reconcile(T0 + timedelta(seconds=live.UNKNOWN_ORDER_GRACE_SEC + 1))
+    assert t.pending() is not None  # 접수된 주문은 더 오래 기다린다
+    t.reconcile(T0 + timedelta(seconds=live.ACCEPTED_ORDER_GRACE_SEC + 1))
+    assert t.pending() is None and error_logs(conn, "접수됐던 주문") == 1
+
+
+def test_non_404_lookup_error_is_logged_rate_limited(conn):
+    b = FakeBroker()
+    b.get_order = lambda uuid_=None, identifier=None: (_ for _ in ()).throw(http_error(500, "server_error"))
+    t = trader(conn, b)
+    set_pending(conn, "err-500", post="accepted", uuid_="u")
+    for s in (0, 5, 30):
+        assert t.reconcile(T0 + timedelta(seconds=s)) is None
+    assert error_logs(conn, "주문 결과 조회 실패") == 1  # 틱마다 쌓이지 않는다
+    t.reconcile(T0 + timedelta(seconds=live.PENDING_ALERT_SEC + 1))
+    assert error_logs(conn, "주문 결과 조회 실패") == 2 and t.pending() is not None
+
+
+def test_long_pending_order_logs_error(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    set_pending(conn, "slow", side="bid", reason="매수")
+    b.by_id["slow"] = {"side": "bid", "state": "wait"}
+    t.reconcile(T0 + timedelta(seconds=10))
+    assert error_logs(conn, "결과 확인 대기") == 0
+    t.reconcile(T0 + timedelta(seconds=live.PENDING_ALERT_SEC + 1))
+    assert error_logs(conn, "state=wait") == 1
+
+
+def test_market_buy_without_trades_uses_executed_funds_or_waits(conn):
+    b = FakeBroker()
+    t = trader(conn, b)
+    set_pending(conn, "mb", side="bid", reason="매수")
+    b.by_id["mb"] = {"side": "bid", "ord_type": "price", "state": "cancel", "price": "1000000",
+                     "executed_volume": "0.01", "paid_fee": "500", "created_at": T0.isoformat(), "trades": []}
+    assert t.reconcile(T0) is None and t.pending() is not None  # 주문 총액을 단가로 기록하지 않는다
+    b.by_id["mb"]["executed_funds"] = "1000000"
+    t.reconcile(T0)
+    assert t.pending() is None and t.position()["avg_buy_price"] == pytest.approx(100_000_000)
+
+
+def fake_response(status, headers=None):
+    return httpx.Response(status, json={} if status == 200 else {"error": {"name": "too_many_requests"}},
+                          headers=headers, request=httpx.Request("GET", "https://api.upbit.com/v1/x"))
+
+
+def test_upbit_429_waits_retry_after_then_retries_once(monkeypatch):
+    from coin_backend import upbit
+    responses = [fake_response(429, {"Retry-After": "1.5"}), fake_response(200)]
+    waits = []
+    monkeypatch.setattr(upbit._client, "get", lambda *a, **kw: responses.pop(0))
+    monkeypatch.setattr(upbit.time, "sleep", waits.append)
+    assert upbit.get_candles("KRW-BTC") == {}
+    assert waits == [1.5] and responses == []
+
+
+def test_upbit_418_raises_without_retry(monkeypatch):
+    from coin_backend import upbit
+    calls = []
+    monkeypatch.setattr(upbit._client, "get", lambda *a, **kw: calls.append(1) or fake_response(418))
+    monkeypatch.setattr(upbit.time, "sleep", lambda s: pytest.fail("차단(418)은 기다리며 재시도하지 않는다"))
+    with pytest.raises(httpx.HTTPStatusError):
+        upbit.get_candles("KRW-BTC")
+    assert len(calls) == 1
+
+
+def test_engine_stop_retry_backs_off_while_throttled(tmp_db, monkeypatch):
+    monkeypatch.setattr("coin_backend.engine.STOP_RETRY", timedelta(0))
+    monkeypatch.setattr("coin_backend.engine.ORDER_RETRY", timedelta(0))
+    b = FakeBroker()
+    with closing(db.connect()) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+        trader(c, b).on_tick(b.price, T0, True, False, BAR)  # 보유
+    b.fail_test = http_error(429, "too_many_requests")
+    low = b.price * 0.9  # 손절가 아래
+
+    async def go():
+        e = Engine(feed=fake_feed([low] * 5), candle_loader=lambda m, bar: candles_from([100.0] * 25), broker=b)
+        await e.start()
+        await e.task
+
+    tests_before = len(b.tests)
+    asyncio.run(go())
+    assert len(b.tests) - tests_before == 1  # 제한 중에는 틱마다 다시 때리지 않는다
+
+
+class FlakyBroker(FakeBroker):
+    def __init__(self, failures):
+        super().__init__()
+        self.failures = failures
+
+    def get_balances(self):
+        if self.failures:
+            self.failures -= 1
+            raise httpx.ConnectError("업비트 점검")
+        return super().get_balances()
+
+
+def test_boot_resume_retries_until_upbit_reachable(tmp_db, monkeypatch):
+    b = FlakyBroker(failures=0)
+    with closing(db.connect()) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+        trader(c, b).on_tick(b.price, T0, True, False, BAR)  # 보유 → 시작 때 잔고 조회
+    b.failures = 2
+    e = Engine(feed=fake_feed([], hold=True), candle_loader=lambda m, bar: candles_from([100.0] * 25), broker=b)
+    monkeypatch.setattr(main, "engine", e)
+    monkeypatch.setattr(main, "BOOT_RETRY_SEC", (0, 0))
+
+    async def go():
+        await main._resume_engine()
+        running = e.running
+        await e.stop()
+        return running
+
+    assert asyncio.run(go()) is True and b.failures == 0
+
+
+def test_boot_resume_does_not_retry_when_disabled(tmp_db, monkeypatch):
+    e = Engine(broker=FakeBroker())
+    calls = []
+    real_start = e.start
+
+    async def start():
+        calls.append(1)
+        await real_start()
+
+    monkeypatch.setattr(e, "start", start)
+    monkeypatch.setattr(main, "engine", e)
+    asyncio.run(main._resume_engine())  # 비활성 → 한 번 확인하고 끝 (재시도 루프에 갇히지 않는다)
+    assert calls == [1] and not e.running

@@ -69,8 +69,13 @@ DRAWDOWN_KEY = "live_drawdown"  # {"peak", "equity", "at", "halted"} — 계좌 
 CONFIRM_PHRASE = "실거래 시작"
 STOP_LOSS_PREFIX = "손절"
 PARTIAL_TP_PREFIX = "부분 익절"
-ORDER_WAIT = (0.3, 0.5, 1.0, 1.5, 2.0)  # 시장가 주문 체결 확인 재조회 간격(초)
+# 시장가 주문 체결 확인 재조회 간격(초). 짧게: 기다리는 동안 전 종목 틱 루프가 멈춘다. 못 본 체결은 다음 틱 reconcile이 기록
+ORDER_WAIT = (0.3, 0.7)
 UNKNOWN_ORDER_GRACE_SEC = 300  # 결과 모르는 주문이 조회에 404면, 이 시간이 지나야 '생성 안 됨'으로 본다
+STOP_UNKNOWN_GRACE_SEC = 60  # 손절 매도는 더 짧게: 대기 중에는 이 종목 손절이 막힌다
+ACCEPTED_ORDER_GRACE_SEC = 1800  # 접수 응답(uuid)까지 받은 주문이 계속 404면, 이 시간 뒤 대기 해제 (운영자 확인 필요)
+PENDING_ALERT_SEC = 60  # 결과 확인 대기가 이보다 길면 error 로그 (같은 주문은 이 간격으로만 다시 기록)
+_pending_alerted: dict[str, datetime] = {}  # identifier → 마지막 경고 시각 (Trader는 틱마다 새로 만들어진다)
 # 주문·결과 기록은 한 번에 하나만: 엔진 스레드와 긴급 정지 요청이 같은 주문을 두 번 기록하거나,
 # 긴급 정지 중에 주문이 나가는 경합을 막는다 (서버 프로세스 하나 기준)
 ORDER_LOCK = threading.RLock()
@@ -473,26 +478,47 @@ class Trader:
             p = self.pending()
             if not p:
                 return None
+            at = now or datetime.now(UTC)
+            age = (at - datetime.fromisoformat(p.get("sent_at") or "1970-01-01T00:00:00+00:00")).total_seconds()
             try:
                 order = (self.broker.get_order(uuid_=p["uuid"]) if p.get("uuid")
                          else self.broker.get_order(identifier=p["identifier"]))
             except httpx.HTTPStatusError as e:
                 if e.response.status_code != 404:
+                    self._pending_alert(p, at, age, f"주문 결과 조회 실패: {upbit.error_message(e)}", immediate=True)
                     return None
                 # 접수 응답을 받았거나 결과를 모르는 주문은 조회 지연일 수 있어 바로 지우지 않는다
-                sent = datetime.fromisoformat(p.get("sent_at") or "1970-01-01T00:00:00+00:00")
-                if p.get("post") == "accepted" or (now or datetime.now(UTC)) - sent < timedelta(
-                        seconds=UNKNOWN_ORDER_GRACE_SEC):
+                accepted = p.get("post") == "accepted"
+                grace = (ACCEPTED_ORDER_GRACE_SEC if accepted
+                         else STOP_UNKNOWN_GRACE_SEC if p.get("side") == "ask" and p["reason"].startswith(STOP_LOSS_PREFIX)
+                         else UNKNOWN_ORDER_GRACE_SEC)
+                if age < grace:
+                    self._pending_alert(p, at, age, "주문이 조회되지 않음(404)")
                     return None
                 self._set_pending(None)
-                self._log("error", f"주문이 {UNKNOWN_ORDER_GRACE_SEC}초 넘게 조회되지 않아 생성 안 됨으로 판단: "
+                verdict = "접수됐던 주문인데 조회되지 않아 대기 해제 (체결 기록 없음)" if accepted else "생성 안 됨으로 판단"
+                self._log("error", f"주문이 {grace}초 넘게 조회되지 않아 {verdict}: "
                                    f"{p['reason']} — 업비트 주문 내역을 직접 확인하세요")
                 return None
-            return self._finish(p, order, now)
+            result = self._finish(p, order, now)
+            if self.pending():
+                self._pending_alert(p, at, age, f"주문 미완료 (state={order.get('state')})")
+            return result
+
+    def _pending_alert(self, p: dict, at: datetime, age: float, msg: str, immediate: bool = False) -> None:
+        """오래 걸리는(immediate=True면 바로) 결과 확인 대기를 error로 남긴다. 같은 주문은 PENDING_ALERT_SEC마다 한 번만."""
+        last = _pending_alerted.get(p["identifier"])
+        if (age < PENDING_ALERT_SEC and not immediate) or (last and at - last < timedelta(seconds=PENDING_ALERT_SEC)):
+            return
+        _pending_alerted[p["identifier"]] = at
+        self._log("error", f"{msg} — {age:.0f}초째 결과 확인 대기, 그동안 {self.market} 손절·주문이 막힙니다 ({p['reason']})")
 
     def _finish(self, p: dict, order: dict, now: datetime | None) -> dict | None:
         if order["state"] in ("wait", "watch"):
             return None
+        if (order.get("ord_type") == "price" and float(order.get("executed_volume") or 0) > 0
+                and not order.get("trades") and not order.get("executed_funds")):
+            return None  # 시장가 매수인데 체결 금액이 아직 없다 → order["price"](주문 총액)로 단가를 잘못 기록하지 않게 다음에 다시 조회
         self._set_pending(None)
         return self._record(order, p["reason"], now or datetime.now(UTC), p.get("meta"))
 
@@ -501,7 +527,7 @@ class Trader:
         if volume <= 0:
             self._log("warning", f"주문 미체결 종료 (state={order['state']}): {reason}")
             return None
-        funds = sum(float(t["funds"]) for t in order.get("trades", []))
+        funds = sum(float(t["funds"]) for t in order.get("trades", [])) or float(order.get("executed_funds") or 0)
         price = funds / volume if funds else float(order.get("price") or 0)
         fee = float(order.get("paid_fee") or 0)
         ts = order.get("created_at") or now.isoformat()

@@ -25,6 +25,7 @@ TICK_INTERVAL = 1.0  # 틱 처리 최소 간격(초)
 CANDLE_RETRY = timedelta(seconds=10)
 ORDER_RETRY = timedelta(seconds=10)  # 전략 주문 실패·차단 후 다음 시도까지
 STOP_RETRY = timedelta(seconds=3)  # 손절 주문 실패 후 재시도 (손절은 전략 대기와 따로)
+THROTTLE_RETRY = timedelta(seconds=10)  # 업비트 요청 수 제한(429/418) 중에는 손절 재시도도 이만큼 이상 쉰다
 SYNC_EVERY = timedelta(seconds=60)  # 봇 포지션을 실제 잔고와 맞추는 주기 (직접 매도 대비)
 CRASH_RETRY_SEC = 5  # 예기치 못한 오류 후 루프 재시작 (손절 감시가 멈춰 있지 않게)
 STEP = candles.UNITS[live.UNIT][1]
@@ -44,6 +45,8 @@ async def ticker_stream(markets: tuple[str, ...], status: dict) -> AsyncIterator
                     msg = json.loads(await asyncio.wait_for(ws.recv(), RECV_TIMEOUT))
                     if "error" in msg:
                         raise RuntimeError(f"업비트 WebSocket 오류: {msg['error']}")
+                    if "code" not in msg or "trade_price" not in msg:  # 시세가 아닌 메시지(상태 등)는 건너뛴다
+                        continue
                     tick = msg["code"], float(msg["trade_price"])
                     delay = 1  # 정상 시세를 받은 뒤에만 백오프 초기화
                     yield tick
@@ -110,6 +113,8 @@ class Engine:
             await asyncio.to_thread(prepare)
         except httpx.HTTPError as e:
             raise EngineError(f"업비트 조회 실패: {upbit.error_message(e)}") from e
+        if self.running:  # 준비하는 사이 다른 start(부팅 재시도·대시보드 활성화)가 먼저 켰다 → 루프 두 개 금지
+            return
         self.status = self._fresh_status()
         self.task = asyncio.create_task(self._run())
 
@@ -172,7 +177,11 @@ class Engine:
                     st["next_order"] = now + ORDER_RETRY
                 except (live.OrderFailed, httpx.HTTPError) as e:
                     view["error"] = f"주문 처리 실패, 잠시 뒤 재시도: {upbit.error_message(e)}"
-                    st["next_order"], st["next_stop"] = now + ORDER_RETRY, now + STOP_RETRY
+                    # 요청 수 제한이면 3초마다 다시 때려 제한·차단을 늘리지 않게 Retry-After(최소 10초)만큼 쉰다
+                    cause = e if isinstance(e, httpx.HTTPStatusError) else e.__cause__
+                    wait = upbit.throttle_wait(cause.response) if isinstance(cause, httpx.HTTPStatusError) else None
+                    throttle = timedelta(0) if wait is None else max(THROTTLE_RETRY, timedelta(seconds=wait))
+                    st["next_order"], st["next_stop"] = now + max(ORDER_RETRY, throttle), now + max(STOP_RETRY, throttle)
             self.status["error"] = "시세 스트림이 끝났습니다"
         except asyncio.CancelledError:
             raise
