@@ -1,9 +1,12 @@
 """FastAPI 앱. 조회·백테스트·실거래 엔진 (주문은 live.py 안전장치를 거쳐서만, 기본 꺼짐)."""
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
+import socket
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone
@@ -99,15 +102,52 @@ ALLOWED_ORIGINS = set(os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http:/
 CSRF_HEADER = "x-coinbot"  # 실거래 쓰기 요청 필수 헤더 (프론트가 붙인다)
 
 
+KILL_PATH = "/api/live/kill"
+TAILNET_PORT = 5173
+TAILNET_RANGE = ipaddress.ip_network("100.64.0.0/10")
+NAME_LOOKUP_SEC = 1.0  # 이름 조회가 이보다 느리면 포기한다 (IP 주소로 접속하면 조회 없이 통과)
+_name_lookup = ThreadPoolExecutor(1, "tailnet-name")  # 조회가 멈춰도 엔진이 쓰는 기본 스레드 풀을 차지하지 않게
+
+
+def _own_tailnet_ip() -> str | None:
+    """이 컴퓨터의 Tailscale IP. 꺼져 있으면 None. UDP connect는 경로만 정하고 패킷을 보내지 않는다."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("100.100.100.100", 53))
+            ip = s.getsockname()[0]
+        return ip if ipaddress.ip_address(ip) in TAILNET_RANGE else None
+    except (OSError, ValueError):
+        return None
+
+
+async def _is_own_tailnet_origin(origin: str) -> bool:
+    """이 컴퓨터 자신의 Tailscale 주소(IP, MagicDNS 전체 이름, 짧은 이름)로 연 프론트 화면인가. 다른 기기·대역 전체는 아니다."""
+    ip = _own_tailnet_ip()
+    if ip is None:
+        return False
+    if origin == f"http://{ip}:{TAILNET_PORT}":
+        return True
+    try:
+        lookup = asyncio.get_running_loop().run_in_executor(_name_lookup, socket.gethostbyaddr, ip)
+        name = (await asyncio.wait_for(lookup, NAME_LOOKUP_SEC))[0].rstrip(".").lower()
+    except (OSError, UnicodeError):  # 조회 실패·시간 초과(TimeoutError는 OSError) → IP만 허용
+        return False
+    return name.endswith(".ts.net") and origin in {f"http://{h}:{TAILNET_PORT}" for h in (name, name.split(".")[0])}
+
+
 @app.middleware("http")
 async def block_cross_site_writes(request: Request, call_next):
     """CSRF 차단 (실거래 활성화·긴급 정지·설정 변경이 걸려 있다).
     1) 브라우저는 교차 출처 POST/PUT에 Origin을 붙인다 → 정확히 허용 목록에 있어야 한다 (Origin 없음 = 브라우저 밖).
     2) /api/live/* 쓰기는 사용자 정의 헤더 필수 → 다른 출처의 폼은 헤더를 못 붙이고, fetch는 preflight에서
-       막힌다 (CORS 허용 없음)."""
+       막힌다 (CORS 허용 없음).
+    예외: 긴급 정지(POST) 하나만 이 컴퓨터의 Tailscale 주소로 연 화면(휴대폰)에서도 받는다. 헤더는 똑같이 필수."""
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         origin = request.headers.get("origin")
-        if origin is not None and origin not in ALLOWED_ORIGINS:
+        phone_kill = (request.method == "POST" and request.url.path == KILL_PATH
+                      and request.headers.get(CSRF_HEADER) == "1")  # 헤더부터: 외부 페이지가 이름 조회를 일으키지 못하게
+        if origin is not None and origin not in ALLOWED_ORIGINS and not (
+                phone_kill and await _is_own_tailnet_origin(origin)):
             return JSONResponse({"detail": "허용되지 않은 출처"}, status_code=403)
         if request.url.path.startswith("/api/live/") and request.headers.get(CSRF_HEADER) != "1":
             return JSONResponse({"detail": f"{CSRF_HEADER} 헤더가 필요합니다"}, status_code=403)

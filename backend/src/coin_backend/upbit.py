@@ -32,12 +32,15 @@ def throttle_wait(r: httpx.Response) -> float | None:
         return 1.0
 
 
-def _send(call):
+def _send(call, before_resend=None):
     """429면 Retry-After만큼(최대 THROTTLE_WAIT_MAX) 쉬고 한 번만 다시 보낸다. 418(차단)은 바로 올린다.
+    before_resend: 쉬고 난 뒤 재전송 바로 앞에서 부른다. 예외를 내면 보내지 않는다.
     call은 시도마다 인증 헤더를 새로 만든다 (nonce 재사용 불가). 429 주문은 생성되지 않으므로 같은 identifier로 재전송해도 안전."""
     r = call()
     if r.status_code == 429:
         time.sleep(min(throttle_wait(r), THROTTLE_WAIT_MAX))
+        if before_resend:
+            before_resend()
         r = call()
     r.raise_for_status()
     return r.json()
@@ -87,8 +90,8 @@ def get_balances() -> list[dict]:
     return _get("/accounts", auth=True)
 
 
-def _post(path: str, body: dict):
-    return _send(lambda: _client.post(path, json=body, headers=_auth(body)))
+def _post(path: str, body: dict, before_resend=None):
+    return _send(lambda: _client.post(path, json=body, headers=_auth(body)), before_resend)
 
 
 def test_order(body: dict) -> dict:
@@ -96,10 +99,10 @@ def test_order(body: dict) -> dict:
     return _post("/orders/test", body)
 
 
-def create_order(body: dict) -> dict:
+def create_order(body: dict, before_resend=None) -> dict:
     """실주문 (POST /v1/orders). body 값은 문자열: 시장가 매수 {side: bid, ord_type: price, price},
-    시장가 매도 {side: ask, ord_type: market, volume}."""
-    return _post("/orders", body)
+    시장가 매도 {side: ask, ord_type: market, volume}. before_resend는 _send 참고 (429 재전송 직전 정지 확인)."""
+    return _post("/orders", body, before_resend)
 
 
 def get_order(uuid_: str | None = None, identifier: str | None = None) -> dict:

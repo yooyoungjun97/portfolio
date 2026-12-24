@@ -33,6 +33,7 @@
 """
 
 import json
+import logging
 import sqlite3
 import threading
 import time as clock
@@ -49,6 +50,7 @@ from coin_backend import db, upbit
 from coin_backend.backtest import MAX_STOP_PCT, MIN_ORDER_KRW, TREND_MA, Candle, atr, daily_vol, sma, vol_weight
 from coin_backend.pnl import FEE_RATE, realized_pnl
 
+log = logging.getLogger(__name__)
 KST = ZoneInfo("Asia/Seoul")
 MARKETS = ("KRW-BTC", "KRW-ETH")  # 신규 매수 종목, 종목마다 계좌 자산의 1/len(MARKETS) 슬롯
 LEGACY_MARKETS = ("KRW-SOL", "KRW-XRP")  # 신규 매수 중단, 기존 보유분 정리 전용 (SOL은 매수가 위 오면 전량 매도, 손절 유지)
@@ -86,6 +88,7 @@ ACCEPTED_ORDER_GRACE_SEC = 1800  # 접수 응답(uuid)까지 받은 주문이 �
 PENDING_ALERT_SEC = 60  # 결과 확인 대기가 이보다 길면 error 로그 (같은 주문은 이 간격으로만 다시 기록)
 THROTTLE_RETRY = timedelta(seconds=10)  # 업비트 요청 수 제한(429/418) 중에는 이만큼 이상 쉰다
 _lookup_paused: dict[str, datetime] = {}  # identifier → 이 시각까지 틱에서 결과 조회를 쉰다 (429/418을 받은 주문)
+_never_sent: set[str] = set()  # 생성되지 않은 것이 확실한데 DB 오류로 pending을 못 비운 주문의 identifier → reconcile이 조회 없이 비운다
 _pending_alerted: dict[str, datetime] = {}  # identifier → 마지막 경고 시각 (Trader는 틱마다 새로 만들어진다)
 # 주문·결과 기록은 한 번에 하나만: 엔진 스레드와 긴급 정지 요청이 같은 주문을 두 번 기록하거나,
 # 긴급 정지 중에 주문이 나가는 경합을 막는다 (서버 프로세스 하나 기준)
@@ -514,7 +517,14 @@ class Trader:
         # 보내기 전에 기록: 응답을 못 받아도(네트워크·재시작) identifier로 결과를 찾아 중복 주문을 막는다
         self._set_pending(pending)
         try:
-            res = self.broker.create_order(body)
+            res = self.broker.create_order(body, before_resend=self._check_resend)
+        except OrderBlocked:  # 429(생성 안 됨) 뒤 재전송하지 않음 → 결과를 확인할 주문이 없다. 신호도 남기지 않는다
+            _never_sent.add(body["identifier"])
+            try:
+                self._set_pending(None)
+            except sqlite3.Error as e:
+                log.warning("보내지 않은 주문의 대기 해제 실패, 다음 reconcile에서 해제: %s", e)
+            raise
         except httpx.HTTPStatusError as e:
             if e.response.status_code < 500:  # 4xx = 거절, 주문 생성 안 됨 → 신호도 남겨 두지 않는다 (재시도 가능)
                 self._set_pending(None)
@@ -530,6 +540,15 @@ class Trader:
         self._mark(mark)
         self._set_pending(pending | {"post": "accepted", "uuid": res.get("uuid")})
         self._log("info", f"주문 접수: {body} ({reason})")
+
+    def _check_resend(self) -> None:
+        """429로 쉬는 사이 긴급 정지·끄기가 눌렸으면 재전송을 막는다. 확인하지 못해도 보내지 않는다."""
+        try:
+            stopped = self.killed() or not self.enabled()
+        except Exception as e:
+            raise OrderBlocked(f"재전송 직전 긴급 정지 확인 실패 — 주문 안 함: {e}") from e
+        if stopped:
+            raise OrderBlocked("재전송 직전 긴급 정지·비활성화 확인 — 주문 안 함")
 
     def _await_fill(self, now: datetime) -> dict | None:
         """접수된 주문의 체결을 잠시 기다려 기록한다. reconcile이 잠금 안에서 pending을 다시 읽으므로 중복 기록 없음."""
@@ -549,6 +568,9 @@ class Trader:
         with ORDER_LOCK:
             p = self.pending()
             if not p:
+                return None
+            if p["identifier"] in _never_sent:
+                self._set_pending(None)
                 return None
             at = now or datetime.now(UTC)
             if now and now < _lookup_paused.get(p["identifier"], now):  # 틱에서만 쉰다. 시작 대조·긴급 정지(now 없음)는 한 번 조회

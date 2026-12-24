@@ -51,7 +51,7 @@ class FakeBroker:
         if self.fail_test:
             raise self.fail_test
 
-    def create_order(self, body):
+    def create_order(self, body, before_resend=None):
         if self.fail_order:
             raise self.fail_order
         self.orders.append(body)
