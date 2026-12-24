@@ -108,6 +108,11 @@ def get_order(uuid_: str | None = None, identifier: str | None = None) -> dict:
     return _get("/order", params, auth=True)
 
 
+def get_open_orders() -> list[dict]:
+    """체결 대기(wait) 주문 목록 (GET /v1/orders/open, 기본 최대 100건). 조회 전용."""
+    return _get("/orders/open", auth=True)
+
+
 def error_message(e: Exception) -> str:
     """업비트 오류 응답 {"error": {"name", "message"}}에서 사람이 읽을 메시지."""
     if isinstance(e, httpx.HTTPStatusError):

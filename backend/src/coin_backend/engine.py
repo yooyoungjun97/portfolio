@@ -23,12 +23,15 @@ RECV_TIMEOUT = 60  # 이 시간 동안 시세가 없으면 끊긴 것으로 보�
 MAX_BACKOFF = 60
 TICK_INTERVAL = 1.0  # 틱 처리 최소 간격(초)
 CANDLE_RETRY = timedelta(seconds=10)
+HOUR_RETRY = timedelta(seconds=60)  # 1시간봉은 선진입에만 쓴다: 조회 실패 후 천천히 재시도
 ORDER_RETRY = timedelta(seconds=10)  # 전략 주문 실패·차단 후 다음 시도까지
 STOP_RETRY = timedelta(seconds=3)  # 손절 주문 실패 후 재시도 (손절은 전략 대기와 따로)
 THROTTLE_RETRY = timedelta(seconds=10)  # 업비트 요청 수 제한(429/418) 중에는 손절 재시도도 이만큼 이상 쉰다
 SYNC_EVERY = timedelta(seconds=60)  # 봇 포지션을 실제 잔고와 맞추는 주기 (직접 매도 대비)
 CRASH_RETRY_SEC = 5  # 예기치 못한 오류 후 루프 재시작 (손절 감시가 멈춰 있지 않게)
 STEP = candles.UNITS[live.UNIT][1]
+HOUR = candles.UNITS["hour"][1]
+HOUR_ERROR = "1시간봉 조회 실패, 급등 선진입 판단 보류"
 WARMUP = max(live.MA_PERIOD, TREND_MA) + 7  # MA200 추세 필터까지 계산할 수 있게
 log = logging.getLogger(__name__)
 
@@ -60,9 +63,18 @@ async def ticker_stream(markets: tuple[str, ...], status: dict) -> AsyncIterator
 
 
 def load_completed(market: str, bar: datetime) -> list[Candle]:
-    """bar 이전의 완성된 일봉. 동기 — 스레드에서 부른다."""
+    """bar 이전의 완성된 일봉. 동기 — 스레드에서 부른다. 전일 봉이 아직 없으면 오류 (그저께 신호로 매매하지 않고 재시도)."""
     with closing(db.connect()) as conn:
-        return candles.load(conn, market, live.UNIT, bar - STEP * WARMUP, bar)
+        xs = candles.load(conn, market, live.UNIT, bar - STEP * WARMUP, bar)
+    if not xs or xs[-1].ts != (bar - STEP).strftime(candles.TS_FMT):
+        raise ValueError("전일 일봉이 아직 없음")
+    return xs
+
+
+def load_hours(market: str, start: datetime, end: datetime) -> list[Candle]:
+    """[start, end)의 완성된 1시간봉. 동기 — 스레드에서 부른다."""
+    with closing(db.connect()) as conn:
+        return candles.load(conn, market, "hour", start, end)
 
 
 class EngineError(Exception):
@@ -71,8 +83,8 @@ class EngineError(Exception):
 
 class Engine:
     def __init__(self, feed: Callable[[tuple[str, ...], dict], AsyncIterator[tuple[str, float]]] = ticker_stream,
-                 candle_loader: Callable = load_completed, broker=upbit):
-        self.feed, self.candle_loader, self.broker = feed, candle_loader, broker
+                 candle_loader: Callable = load_completed, broker=upbit, hour_loader: Callable = load_hours):
+        self.feed, self.candle_loader, self.broker, self.hour_loader = feed, candle_loader, broker, hour_loader
         self.task: asyncio.Task | None = None
         self.status = self._fresh_status()
         # 종목별 화면 상태: last_price, last_tick_at, signal {"bar","entry","exit"}, note, error
@@ -103,10 +115,7 @@ class Engine:
                     raise EngineError("실거래가 활성화되지 않았습니다")
                 if not upbit.has_keys():
                     raise EngineError("업비트 API 키가 없습니다 (.env)")
-                for m in live.ALL_MARKETS:
-                    tm = live.Trader(conn, self.broker, market=m)
-                    tm.reconcile()
-                    tm.sync_position()
+                live.start_check(conn, self.broker)  # 불일치면 신규 매수만 막고 엔진은 켠다 (손절 감시 유지)
         if self.running:
             return
         try:
@@ -140,7 +149,8 @@ class Engine:
         never = datetime.min.replace(tzinfo=UTC)
         # 종목별 루프 상태: 봉·캔들 캐시·재시도 시각이 서로 섞이지 않게 (한 종목 실패가 다른 종목을 막지 않는다)
         loop = {m: {"bar": None, "completed": None, "next_candle": never, "next_order": never, "next_stop": never,
-                    "next_sync": never, "last": 0.0, "ind": None} for m in live.ALL_MARKETS}
+                    "next_sync": never, "last": 0.0, "ind": None,
+                    "hour": None, "hours": None, "next_hour": never, "hour_task": None} for m in live.ALL_MARKETS}
         prices: dict[str, float] = {}
         try:
             async for market, price in self.feed(live.ALL_MARKETS, self.status):
@@ -162,6 +172,12 @@ class Engine:
                 if st["completed"] is not None:
                     entry, exit_ = live.signal(st["completed"], bar_ts, price)
                     view["signal"] = {"bar": bar_ts, "entry": entry, "exit": exit_}
+                if market in live.MARKETS and not entry and live.above_rising_ma5(ind, price):  # 선진입 후보일 때만 1시간봉 조회
+                    for m in dict.fromkeys((live.REGIME_MARKET, market)):
+                        self._ensure_hours(m, loop[m], self.markets[m], cur, now)
+                    day_open, hour_close = st["hours"] or (None, None)
+                    btc_open = (loop[live.REGIME_MARKET]["hours"] or (None,))[0]
+                    ind |= {"day_open": day_open, "hour_close": hour_close, "btc_open": btc_open}
                 sync = now >= st["next_sync"]
                 if sync:
                     st["next_sync"] = now + SYNC_EVERY
@@ -208,6 +224,29 @@ class Engine:
             except Exception as e:  # 어떤 오류든 손절 감시는 멈추지 않는다
                 st["next_candle"] = now + CANDLE_RETRY
                 view["error"] = f"캔들 조회 실패, 전략 판단 보류 (손절은 계속 감시): {e}"
+
+    def _ensure_hours(self, market: str, st: dict, view: dict, cur: datetime, now: datetime) -> None:
+        """st["hours"] = (당일 시가, 직전 1시간봉 종가). 시간이 바뀌면 새로. 첫 1시간봉이 끝나기 전이나 조회 전·실패면 None.
+        조회는 백그라운드로: 느린 응답이 틱 루프(전 종목 손절)를 붙잡지 않게."""
+        hour = candles.floor_time(now, HOUR)
+        if st["hour_task"] and not st["hour_task"].done():
+            return
+        if hour != st["hour"]:
+            st["hours"], st["hour"], st["next_hour"] = None, hour, now
+        if hour != cur and st["hours"] is None and now >= st["next_hour"]:
+            st["next_hour"] = now + HOUR_RETRY
+            st["hour_task"] = asyncio.create_task(self._load_hours(market, st, view, cur, hour))
+
+    async def _load_hours(self, market: str, st: dict, view: dict, cur: datetime, hour: datetime) -> None:
+        try:
+            xs = await asyncio.to_thread(self.hour_loader, market, cur, hour)
+            if not xs or (xs[0].ts, xs[-1].ts) != (cur.strftime(candles.TS_FMT), (hour - HOUR).strftime(candles.TS_FMT)):
+                raise ValueError("당일 첫 봉 또는 직전 봉이 아직 없음")
+            st["hours"] = xs[0].open, xs[-1].close
+            if (view["error"] or "").startswith(HOUR_ERROR):  # 주문 오류 등 다른 메시지는 지우지 않는다
+                view["error"] = None
+        except Exception as e:
+            view["error"] = view["error"] or f"{HOUR_ERROR}: {e}"
 
     def _tick(self, market: str, price: float, now: datetime, entry: bool, exit_: bool, bar_ts: str,
               stop_ok: bool, strategy_ok: bool, sync: bool, prices: dict[str, float],

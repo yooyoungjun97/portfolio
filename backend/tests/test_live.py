@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
@@ -37,6 +38,7 @@ class FakeBroker:
         self.tests, self.orders, self.by_id = [], [], {}
         self.fail_test = self.fail_order = None
         self.fill = True  # False면 주문은 생기지만 응답이 끊긴 것처럼 (네트워크 오류)
+        self.open_orders = []  # get_open_orders 결과 (업비트 체결 대기 주문)
 
     def get_balances(self):
         return [{"currency": "KRW", "balance": str(self.krw), "locked": "0", "avg_buy_price": "0"},
@@ -82,6 +84,9 @@ class FakeBroker:
         if key not in self.by_id:
             raise http_error(404, "order_not_found")
         return self.by_id[key]
+
+    def get_open_orders(self):
+        return self.open_orders
 
 
 @pytest.fixture
@@ -1217,3 +1222,313 @@ def test_boot_resume_does_not_retry_when_disabled(tmp_db, monkeypatch):
     monkeypatch.setattr(main, "engine", e)
     asyncio.run(main._resume_engine())  # 비활성 → 한 번 확인하고 끝 (재시도 루프에 갇히지 않는다)
     assert calls == [1] and not e.running
+
+
+# ---- 시작 대조 ----
+
+def test_start_check_clean_allows_buy_and_clears_old_flag(conn):
+    b = FakeBroker()
+    db.set_setting(conn, live.START_MISMATCH_KEY, json.dumps({"at": "x", "issues": ["예전"]}))
+    assert live.start_check(conn, b) == []
+    assert trader(conn, b).start_mismatch() is None
+    trader(conn, b).on_tick(b.price, T0, True, False, BAR)
+    assert [o["side"] for o in b.orders] == ["bid"]
+
+
+def test_start_check_position_above_balance_blocks_buy_not_stop_loss(conn):
+    b = FakeBroker()
+    trader(conn, b).on_tick(b.price, T0, True, False, BAR)  # BTC 보유
+    trader(conn, b, market="KRW-ETH").on_tick(b.eth_price, T0, True, False, BAR,
+                                                prices={"KRW-BTC": b.price})  # ETH 보유
+    b.eth = 0.0  # 운영자가 ETH를 직접 팔았다 → 봇 기록 > 실제 잔고
+    issues = live.start_check(conn, b)
+    assert len(issues) == 1 and "KRW-ETH" in issues[0]
+    assert trader(conn, b, market="KRW-ETH").position() is None  # 기존 동작: 잔고에 맞춤
+    with pytest.raises(live.OrderBlocked, match="시작 대조"):
+        trader(conn, b, market="KRW-ETH").on_tick(b.eth_price, T0, True, False, NEXT_BAR,
+                                                  prices={"KRW-BTC": b.price})
+    logs = [r[0] for r in conn.execute("SELECT message FROM logs WHERE level='error'")]
+    assert any("시작 대조 불일치" in m for m in logs)
+    # 손절 매도는 막지 않는다
+    n = len(b.orders)
+    events = trader(conn, b).on_tick(b.price * 0.96, T0, False, False, NEXT_BAR)
+    assert b.orders[n]["side"] == "ask" and events[0].startswith(live.STOP_LOSS_PREFIX)
+    assert trader(conn, b).position() is None
+
+
+def test_start_check_unknown_open_order_flags_but_own_pending_does_not(conn):
+    b = FakeBroker()
+    b.open_orders = [{"market": "KRW-BTC", "uuid": "mine", "identifier": "coinbot-1", "side": "bid"}]
+    db.set_setting(conn, pending_key(), json.dumps({"identifier": "coinbot-1", "uuid": "mine", "side": "bid",
+                                                    "reason": "r", "post": "accepted", "sent_at": T0.isoformat()}))
+    b.by_id["mine"] = {"uuid": "mine", "side": "bid", "state": "wait"}  # 아직 체결 대기
+    assert live.start_check(conn, b) == []
+    b.open_orders.append({"market": "KRW-ETH", "uuid": "other", "side": "ask"})  # 봇 기록에 없는 주문
+    b.open_orders.append({"market": "KRW-DOGE", "uuid": "manual", "side": "bid"})  # 봇 종목 아님 → 무시
+    issues = live.start_check(conn, b)
+    assert len(issues) == 1 and "KRW-ETH" in issues[0]
+    assert trader(conn, b).start_mismatch()["issues"] == issues
+
+
+def test_engine_start_with_mismatch_runs_but_does_not_buy(tmp_db):
+    b = FakeBroker()
+    b.open_orders = [{"market": "KRW-BTC", "uuid": "x", "side": "bid"}]
+    with closing(db.connect()) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+
+    async def go():
+        e = Engine(feed=fake_feed([b.price] * 5), candle_loader=buy_signal_candles, broker=b)
+        await e.start()
+        await e.task
+        return e
+
+    e = asyncio.run(go())
+    assert e.task.done() and b.orders == []  # 엔진은 돌았고(손절 감시 유지) 매수는 없다
+    with closing(db.connect()) as c:
+        assert live.Trader(c, b).start_mismatch()["issues"]
+
+
+def test_start_check_open_orders_failure_leaves_db_untouched(conn):
+    b = FakeBroker()
+    trader(conn, b).on_tick(b.price, T0, True, False, BAR)
+    b.btc = 0.0
+
+    def fail():
+        raise httpx.ReadTimeout("응답 없음")
+    b.get_open_orders = fail
+    with pytest.raises(httpx.HTTPError):
+        live.start_check(conn, b)
+    assert trader(conn, b).position() is not None  # 고치기 전에 멈춤 → 다음 시작 때 불일치로 잡힌다
+    b.get_open_orders = lambda: []
+    assert len(live.start_check(conn, b)) == 1
+
+
+# ---- 급등 절반 선진입 ----
+
+# 전일 종가 신호 꺼짐(종가 99 < MA5 100, MA5 상승) + 1시간봉 종가 +2% + BTC +2%. BTC는 상승장(전액 목표)
+SURGE = UP | {"close": 99e6, "ma5": 100e6, "ma5_prev": 99e6, "day_open": 100e6, "hour_close": 102e6, "btc_open": 100e6}
+SURGE_PRICE = 102e6
+DAY2 = T0 + timedelta(days=1)
+
+
+def early_tick(conn, b, ind=SURGE, now=T0, bar=BAR, entry=False, exit_=True, **cfg):
+    """선진입하는 날은 대개 전일 종가 < MA5라 exit_도 켜져 있다."""
+    return trader(conn, b, **cfg).on_tick(b.price, now, entry, exit_, bar, ind=ind)
+
+
+def test_early_entry_buys_half_once_and_same_day_exit_signal_does_not_sell(conn):
+    b = FakeBroker(price=SURGE_PRICE)
+    acts = early_tick(conn, b)
+    assert [o["price"] for o in b.orders] == ["250000"] and "선진입" in acts[0]  # 슬롯 500,000원의 절반
+    assert trader(conn, b).early_bar() == BAR
+    for _ in range(3):  # 중복 매수도, 당일 exit 신호로 되파는 일도 없다
+        assert early_tick(conn, b) == []
+    assert len(b.orders) == 1
+
+
+def test_early_entry_in_down_regime_is_quarter(conn):
+    b = FakeBroker(price=SURGE_PRICE)
+    early_tick(conn, b, ind=SURGE | DOWN)
+    assert b.orders[0]["price"] == "125000"
+
+
+@pytest.mark.parametrize("change", [
+    {"hour_close": 101.99e6}, {"hour_close": None}, {"day_open": None}, {"ma5": 102e6}, {"ma5_prev": 100e6},
+    {"ma5_prev": None}, {"btc_open": 100.01e6}, {"btc_open": None},
+])
+def test_early_entry_needs_every_condition(conn, change):
+    b = FakeBroker(price=SURGE_PRICE)
+    assert early_tick(conn, b, ind=SURGE | change) == [] and b.orders == []
+
+
+def test_early_entry_other_market_needs_btc_price(conn):
+    b = FakeBroker(eth_price=SURGE_PRICE)
+    t = trader(conn, b, market="KRW-ETH")
+    for prices in ({}, {"KRW-BTC": 101.9e6}):
+        assert t.on_tick(b.eth_price, T0, False, True, BAR, prices=prices, ind=SURGE) == []
+    t.on_tick(b.eth_price, T0, False, True, BAR, prices={"KRW-BTC": 102e6}, ind=SURGE)
+    assert [(o["market"], o["price"]) for o in b.orders] == [("KRW-ETH", "250000")]
+
+
+def test_early_entry_toggle_off_and_default_on(conn):
+    db.set_setting(conn, live.CONFIG_KEY, json.dumps({"stop_loss_pct": 3.0}))
+    assert live.load_config(conn).early_entry is True  # 옛 저장 설정에도 기본 켜짐
+    b = FakeBroker(price=SURGE_PRICE)
+    assert early_tick(conn, b, early_entry=False) == [] and b.orders == []
+
+
+def test_early_entry_below_min_order_is_skipped(conn):
+    b = FakeBroker(krw=20_000, price=SURGE_PRICE)  # 슬롯 10,000원의 절반 = 5,000원 < 손절 가능 최소 매수
+    with pytest.raises(live.OrderBlocked, match="최소"):
+        early_tick(conn, b)
+    assert b.orders == []
+
+
+def test_early_confirmed_next_day_fills_rest_and_becomes_normal(conn):
+    b = FakeBroker(price=SURGE_PRICE)
+    early_tick(conn, b)
+    acts = early_tick(conn, b, now=DAY2, bar=NEXT_BAR, entry=True, exit_=False)
+    assert "부족분" in acts[0] and [o["side"] for o in b.orders] == ["bid", "bid"]
+    t = trader(conn, b)
+    assert t.position()["quantity"] * b.price == pytest.approx(500_000, rel=1e-3)
+    assert t.early_bar() is None
+    # 확정 뒤에는 일반 포지션: 신호가 꺼져도 5일선 이탈(exit) 전에는 팔지 않는다
+    assert early_tick(conn, b, now=T0 + timedelta(days=2), bar="2030-01-17T00:00:00", exit_=False) == []
+
+
+@pytest.mark.parametrize("exit_", [True, False])
+def test_early_unconfirmed_next_day_sells_all_even_if_toggled_off(conn, exit_):
+    b = FakeBroker(price=SURGE_PRICE)
+    early_tick(conn, b)
+    quiet = SURGE | {"hour_close": None}
+    acts = early_tick(conn, b, ind=quiet, now=DAY2, bar=NEXT_BAR, exit_=exit_, early_entry=False)
+    assert "미확정" in acts[0] and b.orders[-1]["side"] == "ask"
+    assert trader(conn, b).position() is None and b.btc == pytest.approx(0, abs=1e-8)
+
+
+def test_early_not_sold_while_daily_candles_unknown(conn):
+    b = FakeBroker(price=SURGE_PRICE)
+    early_tick(conn, b)
+    assert early_tick(conn, b, ind=None, now=DAY2, bar=NEXT_BAR, exit_=False) == []  # 캔들 조회 실패 ≠ 미확정
+    assert trader(conn, b).early_bar() == BAR  # 조회되면 그때 판단
+
+
+def test_early_unconfirmed_sell_retries_after_rejection(conn):
+    b = FakeBroker(price=SURGE_PRICE)
+    early_tick(conn, b)
+    b.fail_order = http_error(400)
+    with pytest.raises(live.OrderFailed):
+        early_tick(conn, b, now=DAY2, bar=NEXT_BAR)
+    b.fail_order = None
+    early_tick(conn, b, now=DAY2, bar=NEXT_BAR)
+    assert trader(conn, b).position() is None
+
+
+def test_early_stop_loss_and_no_reentry_same_day(conn):
+    b = FakeBroker(price=SURGE_PRICE)
+    early_tick(conn, b)
+    b.price = SURGE_PRICE * 0.97
+    assert early_tick(conn, b)[0].startswith(live.STOP_LOSS_PREFIX)
+    b.price = SURGE_PRICE
+    assert early_tick(conn, b) == [] and [o["side"] for o in b.orders] == ["bid", "ask"]
+
+
+def test_early_partial_take_profit_still_works(conn):
+    b = FakeBroker(price=SURGE_PRICE)
+    early_tick(conn, b)
+    b.price = SURGE_PRICE * 1.101
+    assert live.PARTIAL_TP_PREFIX in early_tick(conn, b)[0]
+    assert trader(conn, b).early_bar() == BAR  # 남은 수량은 여전히 선진입 포지션
+
+
+def test_early_flag_restored_from_pending_after_crash_before_mark(conn, monkeypatch):
+    b = FakeBroker(price=SURGE_PRICE)
+    monkeypatch.setattr(live.Trader, "_mark", lambda self, mark: None)  # 주문 직후 표시를 남기기 전에 죽은 상황
+    b.fill = False
+    with pytest.raises(httpx.HTTPError):
+        early_tick(conn, b)
+    monkeypatch.undo()
+    b.fill = True
+    assert trader(conn, b).position() is None
+    assert early_tick(conn, b) == [] and len(b.orders) == 1  # 재시작 후 체결 기록, 재매수·당일 매도 없음
+    assert trader(conn, b).early_bar() == BAR
+    early_tick(conn, b, now=DAY2, bar=NEXT_BAR, ind=SURGE | {"hour_close": None})
+    assert trader(conn, b).position() is None
+
+
+def test_early_flag_does_not_leak_to_later_normal_position(conn):
+    b = FakeBroker(price=SURGE_PRICE)
+    early_tick(conn, b)
+    b.price = SURGE_PRICE * 0.97
+    early_tick(conn, b)  # 손절
+    early_tick(conn, b, now=DAY2, bar=NEXT_BAR, entry=True, exit_=False)  # 다음날 일반 매수
+    assert trader(conn, b).position() is not None and trader(conn, b).early_bar() is None
+
+
+def surge_day_candles(market, bar):
+    return candles_from([90e6] * 20 + [96e6, 104e6, 104e6, 104e6, 99e6])  # MA5 101.4 상승 중, 종가 99 < MA5
+
+
+@pytest.mark.parametrize("hours,bought", [
+    ([(0, 100e6, 101e6), (1, 101e6, 102e6), (2, 102e6, 102.5e6)], True),
+    ([(0, 100e6, 101e6), (1, 101e6, 103e6), (2, 103e6, 101.9e6)], False),  # 직전 1시간봉이 +2% 미만
+    ([(0, 100e6, 101e6), (1, 101e6, 103e6)], False),  # 직전 1시간봉이 아직 없음 → 옛 봉으로 판단하지 않는다
+    ([(1, 100e6, 102e6), (2, 102e6, 103e6)], False),  # 첫 봉이 없으면 당일 시가를 모른다
+])
+def test_engine_early_entry_from_hourly_candles(tmp_db, monkeypatch, hours, bought):
+    now = datetime(2030, 1, 15, 3, 30, tzinfo=UTC)
+
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+    monkeypatch.setattr("coin_backend.engine.datetime", FixedTime)
+    calls = []
+
+    def hour_loader(market, start, end):
+        calls.append((market, start.isoformat(), end.isoformat()))
+        return [Candle(f"2030-01-15T{h:02}:00:00", o, max(o, c), min(o, c), c) for h, o, c in hours]
+
+    b = FakeBroker(price=103e6)
+    with closing(db.connect()) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+
+    async def feed(markets, status):
+        for _ in range(5):
+            yield "KRW-BTC", b.price
+            await asyncio.sleep(0.02)  # 1시간봉은 백그라운드로 불러온다
+
+    async def go():
+        e = Engine(feed=feed, candle_loader=surge_day_candles, hour_loader=hour_loader, broker=b)
+        await e.start()
+        await e.task
+        monkeypatch.setattr(main, "engine", e)
+        return await main.live_status()
+
+    status = asyncio.run(go())
+    assert [o["side"] for o in b.orders] == (["bid"] if bought else [])
+    assert calls == [("KRW-BTC", "2030-01-15T00:00:00+00:00", "2030-01-15T03:00:00+00:00")]  # 시간당 한 번만 조회
+    assert ("선진입" in (status["markets"][0]["note"] or "")) is bought  # 대시보드 상태 표시
+
+
+def test_engine_slow_hourly_fetch_does_not_delay_stop_loss(tmp_db, monkeypatch):
+    now = datetime(2030, 1, 15, 3, 30, tzinfo=UTC)
+
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+    monkeypatch.setattr("coin_backend.engine.datetime", FixedTime)
+    release = threading.Event()
+    b = FakeBroker(price=110e6)
+    with closing(db.connect()) as c:
+        db.set_setting(c, live.ENABLED_KEY, "1")
+        trader(c, b).on_tick(b.price, T0, True, False, BAR)
+    b.price = 103e6  # 손절가 아래지만 5일선 위 → 1시간봉 조회 후보이기도 하다
+
+    async def go():
+        e = Engine(feed=fake_feed([b.price]), candle_loader=surge_day_candles,
+                   hour_loader=lambda *a: release.wait(5) and [], broker=b)
+        await e.start()
+        await e.task
+        sold_while_fetching = [o["side"] for o in b.orders] == ["bid", "ask"]
+        release.set()
+        return sold_while_fetching
+
+    assert asyncio.run(go())
+
+
+def test_daily_loader_rejects_missing_previous_day(tmp_db, monkeypatch):
+    from coin_backend import engine
+    bar = datetime(2030, 1, 15, tzinfo=UTC)
+    day = lambda d: Candle(f"2030-01-{d:02}T00:00:00", 1, 1, 1, 1)  # noqa: E731
+    monkeypatch.setattr(engine.candles, "load", lambda *a: [day(12), day(13)])
+    with pytest.raises(ValueError, match="전일"):  # 그저께 신호로 선진입을 '미확정' 청산하지 않게
+        engine.load_completed("KRW-BTC", bar)
+    monkeypatch.setattr(engine.candles, "load", lambda *a: [day(13), day(14)])
+    assert engine.load_completed("KRW-BTC", bar)[-1].ts == "2030-01-14T00:00:00"
+
+
+def test_api_early_entry_toggle(api):
+    assert api.get("/api/live/status").json()["config"]["early_entry"] is True
+    assert api.put("/api/live/config", json={"early_entry": False}).json()["config"]["early_entry"] is False

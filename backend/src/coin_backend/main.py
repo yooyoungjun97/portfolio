@@ -347,6 +347,7 @@ class LiveConfigUpdate(BaseModel):
     partial_tp_pct: float | None = Field(None, ge=1, le=100)
     partial_tp_fraction: float | None = Field(None, gt=0, lt=1)  # 1 이상이면 전량 매도라 부분 익절이 아니다
     regime_half: bool | None = None
+    early_entry: bool | None = None
 
 
 @app.get("/api/live/status")
@@ -364,7 +365,7 @@ async def live_status():
                     "last_price": price,
                     "last_tick_at": view["last_tick_at"],
                     "signal": view["signal"],
-                    "note": view["note"],
+                    "note": view["note"] or ("급등 선진입 보유 중 (목표의 절반, 다음 일봉 신호로 확정·청산)" if tm.early_bar() else None),
                     "error": view["error"],
                     "pending_order": tm.pending(),
                     "position": dict(pos) | {
@@ -381,6 +382,7 @@ async def live_status():
                 "enabled": t.enabled(),
                 "killed": t.killed(),
                 "halted_today": t.halted(now),
+                "start_mismatch": t.start_mismatch(),
                 "drawdown": t.drawdown() if t.cfg.drawdown_guard else None,
                 "running": engine.running,
                 "connected": engine.status["connected"],

@@ -18,6 +18,7 @@ type Config = {
   partial_tp_pct: number
   partial_tp_fraction: number
   regime_half: boolean
+  early_entry: boolean
 }
 // 매매 근거 (백엔드 trades.detail)
 type Detail = Partial<{ close: number | null; ma5: number | null; ma5_prev: number | null; ma200: number | null; vol20: number | null; atr14: number | null; weight: number; amount: number; stop_mode: string; stop_price: number | null }>
@@ -82,6 +83,7 @@ const optionsText = (c: Config) =>
     c.drawdown_guard && `드로다운 -${c.drawdown_limit_pct}% 매수 중단`,
     c.partial_tp && `부분 익절 +${c.partial_tp_pct}%·${fracText(c.partial_tp_fraction)}`,
     c.regime_half && '하락장(BTC<20일선) 진입 절반',
+    c.early_entry && '급등 절반 선진입',
   ]
     .filter(Boolean)
     .join(' · ')
@@ -405,6 +407,9 @@ function ConfigForm({ cfg, disabled, onSave }: { cfg: Config; disabled: boolean;
         </label>
         <label>
           <input type="checkbox" checked={c.regime_half} onChange={(e) => setC({ ...c, regime_half: e.target.checked })} /> 하락장(BTC&lt;20일선) 진입 절반
+        </label>
+        <label>
+          <input type="checkbox" checked={c.early_entry} onChange={(e) => setC({ ...c, early_entry: e.target.checked })} /> 급등 절반 선진입
         </label>
         {c.drawdown_guard && (
           <label>

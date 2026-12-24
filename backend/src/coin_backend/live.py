@@ -16,6 +16,10 @@
 - 하락장 절반 (운영자 결정 2026-12-21, 기본 켜짐): BTC 전일 종가 < BTC 20일선(전일 포함 20일 종가 평균)이면 모든 종목의
   목표 금액을 슬롯 예산의 절반으로 (신규 진입·부족분 추가 매수 모두). 보유분은 강제 매도하지 않는다.
   BTC 데이터 부족·조회 실패면 전액 목표로 동작하고 매수 사유·엔진 기록에 남긴다.
+- 급등 절반 선진입 (운영자 결정 2026-12-23, 기본 켜짐): 매수 신호가 꺼진 날 보유가 없는 종목이 직전 1시간봉 종가 ≥ 당일 시가 +2%,
+  현재가 > 5일선, 5일선 상승, BTC 현재가 ≥ BTC 당일 시가 +2% 를 모두 만족하면 목표 금액의 절반 매수 (하락장 절반과 겹치면 1/4). 종목당 하루 1회.
+  다음 봉에서 매수 신호가 켜지면 일반 포지션이 되어 부족분을 채우고, 꺼져 있으면 첫 점검에 전량 매도한다.
+  산 날에는 5일선 이탈 매도를 적용하지 않는다 (신호가 꺼진 날이라 대개 이미 이탈 상태다). 손절·부분 익절은 그대로.
 
 안전장치:
 - 실거래 활성화(live_enabled)는 기본 꺼짐, 킬 스위치가 걸리면 모든 종목에서 어떤 주문도 나가지 않는다. 주문 직전 DB에서 다시 읽는다.
@@ -23,6 +27,8 @@
 - 중복 주문 방지: (1) 신호가 난 봉을 기록해 같은 신호로 두 번 사지/팔지 않는다 (2) 결과를 모르는 주문(pending)이 있으면
   확인될 때까지 그 종목은 새 주문을, 다른 종목은 새 매수를 내지 않는다 (원화 잔고·계좌 자산이 확정되지 않음)
   (3) 주문마다 새 identifier를 붙여 재시작 후 identifier로 결과를 찾는다. (1)(2)는 종목별 설정 키에 저장한다.
+- 시작 대조 (start_check): 엔진 시작 때 봇 포지션·미확인 주문을 업비트 잔고·대기 주문과 맞춰 보고, 어긋나면
+  신규 매수만 막는다 (매도·손절은 계속). 다음 시작 때 다시 대조해 맞으면 해제.
 - 출금·주문 취소 API는 없다.
 """
 
@@ -50,6 +56,7 @@ ALL_MARKETS = MARKETS + LEGACY_MARKETS
 UNIT = "day"
 MA_PERIOD = 5  # 신호: 전일 종가와 이 기간 이동평균(5일선)을 비교
 REGIME_MARKET, REGIME_MA = "KRW-BTC", 20  # 하락장 판단: BTC 전일 종가 < BTC 20일선
+EARLY_SURGE_PCT = 2.0  # 급등 선진입: 종목 1시간봉 종가와 BTC 현재가가 각각 당일 시가 대비 이만큼 이상
 assert REGIME_MARKET in MARKETS  # 엔진이 이 종목 일봉 상태를 MARKETS 루프에서 꺼내 쓴다
 ALL_IN_RATIO = 0.999  # 매수는 사용 가능 원화의 99.9%까지 (수수료 0.05% 여유)
 
@@ -62,10 +69,12 @@ SELL_BAR_KEY = "live_sell_signal_bar"
 PENDING_KEY = "live_pending_order"  # 결과 확인 전 주문 {"identifier", "side", "reason", "body"}
 TOPUP_BAR_KEY = "live_topup_signal_bar"  # 부족분 추가 매수를 판단한 신호 봉 (봉당 한 번만 판단)
 PARTIAL_TP_KEY = "live_partial_tp"  # 부분 익절을 시도한 포지션의 entered_at (새 포지션이면 값이 달라 다시 적용)
+EARLY_KEY = "live_early_entry_bar"  # 급등 선진입을 한 봉 (하루 1회 제한 + 지금 포지션이 선진입인지). 신호 확정·일반 매수면 ""
 # 계좌 전체 키
 HALT_KEY = "live_halted_date"  # 일일 손실 한도에 닿은 KST 날짜
 DAY_BASE_KEY = "live_day_base"  # {"date", "unrealized": {종목: 값}, "capital"} — 그날 기준값
 DRAWDOWN_KEY = "live_drawdown"  # {"peak", "equity", "at", "halted"} — 계좌 고점 대비 낙폭 킬스위치. ""=고점 새로 잡음
+START_MISMATCH_KEY = "live_start_mismatch"  # {"at", "issues"} — 시작 대조 불일치. 값이 있으면 신규 매수 금지 (매도·손절은 그대로)
 CONFIRM_PHRASE = "실거래 시작"
 STOP_LOSS_PREFIX = "손절"
 PARTIAL_TP_PREFIX = "부분 익절"
@@ -100,6 +109,7 @@ class Config:
     partial_tp_pct: float = 10.0
     partial_tp_fraction: float = 1 / 3
     regime_half: bool = True  # 운영자 승인으로 기본 켜짐: BTC 전일 종가 < BTC 20일선이면 목표 금액 절반
+    early_entry: bool = True  # 운영자 승인으로 기본 켜짐: 매수 신호 없는 날 급등하면 목표 금액 절반 선진입
 
 
 def key(base: str, market: str) -> str:
@@ -171,6 +181,20 @@ def indicators(completed: list[Candle]) -> dict:
             "vol20": last(daily_vol(closes)), "atr14": last(atr(completed))}
 
 
+def above_rising_ma5(ind: dict | None, price: float) -> bool:
+    ma, prev = (ind or {}).get("ma5"), (ind or {}).get("ma5_prev")
+    return ma is not None and prev is not None and price > ma > prev
+
+
+def early_signal(ind: dict | None, price: float, btc_price: float | None) -> bool:
+    """급등 선진입 조건. ind의 day_open·hour_close·btc_open(엔진이 1시간봉에서 채움)을 하나라도 모르면 False."""
+    day_open, hour_close, btc_open = ((ind or {}).get(k) for k in ("day_open", "hour_close", "btc_open"))
+    if not (day_open and hour_close and btc_open and btc_price):
+        return False
+    up = 100 + EARLY_SURGE_PCT
+    return hour_close * 100 >= day_open * up and btc_price * 100 >= btc_open * up and above_rising_ma5(ind, price)
+
+
 def slot_budget(cfg: Config, equity: float) -> float:
     """종목 하나에 넣을 수 있는 최대 원화 = 운용 자산 ÷ 종목 수. 운용 자산 = 계좌 자산 (고정 모드면 상한까지)."""
     base = min(equity, cfg.trade_budget_krw) if cfg.budget_mode == "fixed" else equity
@@ -188,6 +212,35 @@ def buy_amount(cfg: Config, krw_available: float, equity: float, weight: float =
     사용 가능 원화의 99.9%를 넘지 않는다."""
     target = slot_budget(cfg, equity) * min(max(weight, 0.0), 1.0)
     return max(0, floor(min(target - held, krw_available * ALL_IN_RATIO)))
+
+
+def start_check(conn: sqlite3.Connection, broker=upbit) -> list[str]:
+    """엔진 시작 때 DB 기록(포지션·미확인 주문)을 업비트 잔고·대기 주문과 대조한다. 불일치 목록을 돌려준다.
+    불일치면 START_MISMATCH_KEY를 남겨 신규 매수를 막고, 다음 시작 때 다시 대조해 맞으면 해제한다.
+    잔고가 봇 기록보다 많은 것은 불일치가 아니다 (운영자가 직접 산 코인). 로그에 수량·금액은 남기지 않는다."""
+    # 조회부터: 대기 주문 조회가 실패하면 DB를 고치기(sync_position) 전에 멈춰, 다음 시작 때 불일치를 놓치지 않게
+    known = {v for m in ALL_MARKETS if (p := Trader(conn, broker, market=m).pending())
+             for v in (p.get("uuid"), p.get("identifier")) if v}
+    open_orders = broker.get_open_orders()
+    issues = [f"{o['market']} 봇 기록에 없는 업비트 대기 주문 ({o.get('side')})" for o in open_orders
+              if o.get("market") in ALL_MARKETS and not ({o.get("uuid"), o.get("identifier")} & known)]
+    for m in ALL_MARKETS:
+        t = Trader(conn, broker, market=m)
+        t.reconcile()  # 결과를 모르던 주문부터 기록해야 포지션을 제대로 비교한다
+        before = t.position()
+        t.sync_position()  # 봇 기록 > 실제 잔고면 잔고에 맞춘다 (기존 동작). 맞췄다면 불일치로 알린다
+        after = t.position()
+        if before and (not after or after["quantity"] < before["quantity"]):
+            issues.append(f"{m} 봇 포지션 기록이 실제 잔고보다 많았음 (잔고에 맞춤)")
+    prev = db.get_setting(conn, START_MISMATCH_KEY)
+    if issues:
+        db.set_setting(conn, START_MISMATCH_KEY, json.dumps({"at": datetime.now(UTC).isoformat(), "issues": issues}))
+        db.add_log(conn, "error", "[실거래] 시작 대조 불일치 — 신규 매수 중단 (매도·손절은 계속): " + "; ".join(issues)
+                   + " — 업비트를 확인·정리한 뒤 실거래를 껐다 켜면 다시 대조")
+    elif prev:
+        db.set_setting(conn, START_MISMATCH_KEY, "")
+        db.add_log(conn, "info", "[실거래] 시작 대조 일치 — 신규 매수 중단 해제")
+    return issues
 
 
 def fmt_volume(v: float) -> str:
@@ -217,6 +270,10 @@ class Trader:
 
     def halted(self, now: datetime) -> bool:
         return db.get_setting(self.conn, HALT_KEY) == kst_date(now)
+
+    def start_mismatch(self) -> dict | None:
+        raw = db.get_setting(self.conn, START_MISMATCH_KEY)
+        return json.loads(raw) if raw else None
 
     def drawdown(self) -> dict | None:
         raw = db.get_setting(self.conn, DRAWDOWN_KEY)
@@ -287,6 +344,10 @@ class Trader:
 
     def position(self, market: str | None = None) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM positions WHERE market=?", (market or self.market,)).fetchone()
+
+    def early_bar(self) -> str | None:
+        """지금 포지션이 신호 확정 전 선진입이면 산 봉, 아니면 None."""
+        return (db.get_setting(self.conn, key(EARLY_KEY, self.market)) or None) if self.position() else None
 
     def positions(self) -> dict[str, sqlite3.Row]:
         return {m: p for m in ALL_MARKETS if (p := self.position(m))}
@@ -376,6 +437,8 @@ class Trader:
         if self.market in LEGACY_MARKETS:
             raise OrderBlocked(f"{self.market} 신규 매수 중단 종목 — 기존 보유분 정리만")
         self._guard()
+        if self.start_mismatch():
+            raise OrderBlocked("시작 대조에서 DB·업비트 불일치 — 신규 매수 중단 (확인 후 실거래를 껐다 켜면 다시 대조)")
         pos = self.position()  # 보유 중이면 목표 금액까지 부족분만 추가 매수 (종목당 슬롯 하나는 그대로)
         if self.any_pending():  # 다른 종목 주문 결과를 모르면 원화 잔고·계좌 자산이 확정되지 않는다
             raise OrderBlocked("다른 종목의 주문 결과 확인 대기 — 매수 보류")
@@ -554,6 +617,8 @@ class Trader:
                 detail["stop_price"] = stop or (avg * (1 - sl / 100) if sl else None)
             else:  # 새 포지션: 부분 익절 다시 적용 (entered_at이 같아도)
                 self.conn.execute("DELETE FROM settings WHERE key=?", (key(PARTIAL_TP_KEY, self.market),))
+                # 선진입 여부는 주문 기록(meta)에서: 주문 직후 죽었다 살아나도 표시가 남고, 예전 표시가 일반 매수에 붙지 않는다
+                self._mark((EARLY_KEY, detail.get("early_bar", "")))
                 self.conn.execute("INSERT INTO positions(market, quantity, avg_buy_price, entered_at, stop_price) "
                                   "VALUES (?,?,?,?,?)", (self.market, volume, price, ts,
                                                          detail["stop_price"] if "atr_dist" in detail else None))
@@ -692,6 +757,18 @@ class Trader:
                 done.append(reason)
             return done
 
+        if early := self.early_bar():
+            # 일봉을 못 불러온 동안의 entry=False는 미확정이 아니다 → 불러올 때까지 판단 보류
+            if early != bar_ts and (ind or {}).get("ma5_prev") is not None:
+                if not entry:  # SELL_BAR 표시 없이: 거절·미체결이면 다 팔릴 때까지 다시 시도 (중복은 pending·잔고 상한이 막는다)
+                    reason = f"{self.market} 급등 선진입 미확정 (전일 종가 매수 신호 없음) — 전량 매도"
+                    self.sell(price, now, reason, meta={k: ind.get(k) for k in ("close", "ma5", "ma5_prev")})
+                    return done + [reason]
+                self._mark((EARLY_KEY, ""))
+                self._log("info", f"{self.market} 급등 선진입 확정 — 일반 포지션으로 전환, 부족분은 기존 규칙대로 매수")
+            else:
+                exit_ = False  # 산 날의 이탈 신호는 살 때 이미 알던 것
+
         if pos and exit_ and db.get_setting(self.conn, key(SELL_BAR_KEY, self.market)) != bar_ts:
             reason = f"{self.market} 종가 < {MA_PERIOD}일선 이탈 — 전량 매도"
             meta = {k: (ind or {}).get(k) for k in ("close", "ma5", "ma5_prev")}
@@ -724,6 +801,20 @@ class Trader:
             if self.buy(now, reason, mark=(TOPUP_BAR_KEY, bar_ts), meta=meta, prices=prices) or self.pending():
                 self._regime_warn(meta)
                 done.append(reason)
+        elif (not pos and not entry and self.cfg.early_entry and early_signal(ind, price, prices.get(REGIME_MARKET))
+              and db.get_setting(self.conn, key(EARLY_KEY, self.market)) != bar_ts):
+            skip, meta = self.buy_plan(ind)
+            if skip:
+                self._mark((EARLY_KEY, bar_ts))
+                self._log("info", skip)
+                return done + [skip]
+            meta |= {"weight": meta["weight"] * 0.5, "early_bar": bar_ts}
+            meta |= {k: ind[k] for k in ("day_open", "hour_close", "btc_open")}
+            reason = (f"{self.market} 급등 선진입: 1시간봉 종가·BTC 모두 당일 시가 +{EARLY_SURGE_PCT:g}% 이상, 5일선 위 "
+                      "— 목표의 절반 시장가 매수") + self._regime_note(meta)
+            self.buy(now, reason, mark=(EARLY_KEY, bar_ts), meta=meta, prices=prices)
+            self._regime_warn(meta)
+            done.append(reason)
         return done
 
     def _regime_note(self, meta: dict) -> str:
