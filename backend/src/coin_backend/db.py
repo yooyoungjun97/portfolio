@@ -103,10 +103,12 @@ def get_setting(conn: sqlite3.Connection, key: str) -> str | None:
     return row["value"] if row else None
 
 
-def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+def set_setting(conn: sqlite3.Connection, key: str, value: str, commit: bool = True) -> None:
+    """commit=False면 호출한 쪽의 트랜잭션에 묶는다 (다른 변경과 함께 커밋·롤백)."""
     conn.execute("INSERT INTO settings(key, value, changed_at) VALUES (?,?,?)",
                  (key, value, datetime.now(UTC).isoformat()))
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def add_log(conn: sqlite3.Connection, level: str, message: str) -> None:

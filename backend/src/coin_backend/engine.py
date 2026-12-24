@@ -26,7 +26,6 @@ CANDLE_RETRY = timedelta(seconds=10)
 HOUR_RETRY = timedelta(seconds=60)  # 1시간봉은 선진입에만 쓴다: 조회 실패 후 천천히 재시도
 ORDER_RETRY = timedelta(seconds=10)  # 전략 주문 실패·차단 후 다음 시도까지
 STOP_RETRY = timedelta(seconds=3)  # 손절 주문 실패 후 재시도 (손절은 전략 대기와 따로)
-THROTTLE_RETRY = timedelta(seconds=10)  # 업비트 요청 수 제한(429/418) 중에는 손절 재시도도 이만큼 이상 쉰다
 SYNC_EVERY = timedelta(seconds=60)  # 봇 포지션을 실제 잔고와 맞추는 주기 (직접 매도 대비)
 CRASH_RETRY_SEC = 5  # 예기치 못한 오류 후 루프 재시작 (손절 감시가 멈춰 있지 않게)
 STEP = candles.UNITS[live.UNIT][1]
@@ -105,14 +104,17 @@ class Engine:
 
     async def start(self) -> None:
         """실거래 활성화 상태에서만 시작한다. 시작 전에 미확인 주문·포지션을 업비트와 맞춘다."""
+        def check(conn):
+            t = live.Trader(conn, self.broker)
+            if t.killed():
+                raise EngineError("긴급 정지 상태입니다. 해제한 뒤 다시 활성화하세요")
+            if not t.enabled():
+                raise EngineError("실거래가 활성화되지 않았습니다")
+
         def prepare():
             with closing(db.connect()) as conn:
                 live.migrate_legacy_keys(conn)
-                t = live.Trader(conn, self.broker)
-                if t.killed():
-                    raise EngineError("긴급 정지 상태입니다. 해제한 뒤 다시 활성화하세요")
-                if not t.enabled():
-                    raise EngineError("실거래가 활성화되지 않았습니다")
+                check(conn)
                 if not upbit.has_keys():
                     raise EngineError("업비트 API 키가 없습니다 (.env)")
                 live.start_check(conn, self.broker)  # 불일치면 신규 매수만 막고 엔진은 켠다 (손절 감시 유지)
@@ -120,10 +122,16 @@ class Engine:
             return
         try:
             await asyncio.to_thread(prepare)
+            if self.running:  # 준비하는 사이 다른 start(부팅 재시도·대시보드 활성화)가 먼저 켰다 → 루프 두 개 금지
+                return
+            with closing(db.connect()) as conn:  # 준비하는 사이 긴급 정지·끄기가 눌렸으면 켜지 않는다 (여기부터 await 없음)
+                check(conn)
+        except EngineError:  # 꺼짐·긴급 정지·키 없음: __cause__ 없음 = 재시도하지 않을 이유
+            raise
         except httpx.HTTPError as e:
             raise EngineError(f"업비트 조회 실패: {upbit.error_message(e)}") from e
-        if self.running:  # 준비하는 사이 다른 start(부팅 재시도·대시보드 활성화)가 먼저 켰다 → 루프 두 개 금지
-            return
+        except Exception as e:  # JSON 해석 실패·DB 오류 등
+            raise EngineError(f"엔진 시작 준비 실패: {upbit.error_message(e)}") from e
         self.status = self._fresh_status()
         self.task = asyncio.create_task(self._run())
 
@@ -193,11 +201,13 @@ class Engine:
                     st["next_order"] = now + ORDER_RETRY
                 except (live.OrderFailed, httpx.HTTPError) as e:
                     view["error"] = f"주문 처리 실패, 잠시 뒤 재시도: {upbit.error_message(e)}"
-                    # 요청 수 제한이면 3초마다 다시 때려 제한·차단을 늘리지 않게 Retry-After(최소 10초)만큼 쉰다
+                    # 요청 수 제한이면 3초마다 다시 때려 제한·차단을 늘리지 않게 쉰다: 전략은 Retry-After(최소 10초), 손절은 throttle_pause
                     cause = e if isinstance(e, httpx.HTTPStatusError) else e.__cause__
-                    wait = upbit.throttle_wait(cause.response) if isinstance(cause, httpx.HTTPStatusError) else None
-                    throttle = timedelta(0) if wait is None else max(THROTTLE_RETRY, timedelta(seconds=wait))
-                    st["next_order"], st["next_stop"] = now + max(ORDER_RETRY, throttle), now + max(STOP_RETRY, throttle)
+                    order_wait, stop_wait = ORDER_RETRY, STOP_RETRY
+                    if isinstance(cause, httpx.HTTPStatusError) and (pause := live.throttle_pause(cause.response)):
+                        retry_after = timedelta(seconds=upbit.throttle_wait(cause.response))
+                        order_wait, stop_wait = max(ORDER_RETRY, live.THROTTLE_RETRY, retry_after), max(STOP_RETRY, pause)
+                    st["next_order"], st["next_stop"] = now + order_wait, now + stop_wait
             self.status["error"] = "시세 스트림이 끝났습니다"
         except asyncio.CancelledError:
             raise
@@ -254,7 +264,10 @@ class Engine:
         with closing(db.connect()) as conn:
             t = live.Trader(conn, self.broker, market=market)
             if sync and t.position() and t.enabled() and not t.killed():
-                t.sync_position()
+                try:
+                    t.sync_position()
+                except Exception as e:  # 잔고 맞춤 실패로 이번 틱의 손절 판단을 건너뛰면 안 된다 (SYNC_EVERY 뒤 다시)
+                    log.warning("%s 잔고 맞춤 실패: %s", market, upbit.error_message(e))
             events = t.on_tick(price, now, entry, exit_, bar_ts, stop_ok, strategy_ok, prices, ind)
             if sync and t.enabled() and not t.killed():
                 # 손절 판단 뒤에, 어떤 실패도 삼킨다: 드로다운 갱신 때문에 손절이 늦거나 루프가 죽으면 안 된다 (매수 직전 재확인)

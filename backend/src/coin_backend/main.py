@@ -62,7 +62,7 @@ BOOT_RETRY_SEC = (5, 60)  # 자동 재개가 업비트 조회 실패로 막히�
 
 async def _resume_engine() -> None:
     """재시작 복원: 실거래가 켜져 있었고 킬 스위치가 꺼져 있으면 엔진을 다시 켠다 (포지션·설정은 DB에 있다).
-    업비트 점검·네트워크·429로 실패하면 보유 포지션 손절 감시가 멈춘 상태이므로 될 때까지 재시도한다.
+    업비트 점검·네트워크·429·응답 해석·DB 오류로 실패하면 보유 포지션 손절 감시가 멈춘 상태이므로 될 때까지 재시도한다.
     꺼짐·긴급 정지·키 없음은 재시도하지 않는다 (start()가 매번 다시 확인하므로 도중에 꺼도 멈춘다)."""
     delay = BOOT_RETRY_SEC[0]
     while True:
@@ -71,7 +71,7 @@ async def _resume_engine() -> None:
             log.warning("실거래 엔진 자동 재개")
             return
         except EngineError as e:
-            if not isinstance(e.__cause__, httpx.HTTPError):
+            if e.__cause__ is None:  # 꺼짐·긴급 정지·키 없음
                 log.info("실거래 엔진 시작 안 함: %s", e)
                 return
             engine.status["error"] = f"자동 재개 실패, {delay}초 후 재시도 (손절 감시 멈춤): {e}"
@@ -408,13 +408,15 @@ async def live_enable(req: Confirm):
     with closing(db.connect()) as conn:
         if live.Trader(conn).killed():
             raise HTTPException(409, "긴급 정지 상태입니다. 먼저 해제하세요")
+        was_enabled = live.Trader(conn).enabled()
         db.set_setting(conn, live.ENABLED_KEY, "1")
         db.add_log(conn, "warning", "[실거래] 실거래 활성화 (대시보드)")
     try:
         await engine.start()
     except EngineError as e:
-        with closing(db.connect()) as conn:
-            db.set_setting(conn, live.ENABLED_KEY, "0")
+        if not was_enabled and not engine.running:  # 겹친 다른 활성화가 이미 켰으면 끄지 않는다. 원래 켜져 있었으면(부팅 재시도 중) 그대로 둔다: 0으로 바꾸면 재시도까지 멈춘다
+            with closing(db.connect()) as conn:
+                db.set_setting(conn, live.ENABLED_KEY, "0")
         raise HTTPException(409, str(e)) from e
     return await live_status()
 
