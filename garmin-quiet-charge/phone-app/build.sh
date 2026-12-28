@@ -22,7 +22,8 @@ java -cp "$PG/*" proguard.ProGuard -injars "$OUT/garmin11.jar" \
 
 java -Dstdout.encoding=UTF-8 -cp "$ASM/*" tools/Desugar.java "$OUT/garmin7.jar" "$OUT/garmin8.jar"
 
-javac --release 8 -Xlint:-options -Xmaxwarns 1 -encoding UTF-8 -cp "$OUT/aar/classes.jar:$FW" -d "$OUT/classes" $(find src -name '*.java') 2> "$OUT/javac.log" || { cat "$OUT/javac.log"; exit 1; }
+aapt package -f -m -J "$OUT/gen" -M AndroidManifest.xml -S res -I "$FW"
+javac --release 8 -Xlint:-options -Xmaxwarns 1 -encoding UTF-8 -cp "$OUT/aar/classes.jar:$FW" -d "$OUT/classes" $(find src "$OUT/gen" -name '*.java') 2> "$OUT/javac.log" || { cat "$OUT/javac.log"; exit 1; }
 grep -v 'bad path\|class file\|warning: Cannot find annotation\|reason:' "$OUT/javac.log" || true
 dalvik-exchange --dex --min-sdk-version=28 --output="$OUT/classes.dex" "$OUT/classes" "$OUT/garmin8.jar"
 aapt package -f -M AndroidManifest.xml -S res -I "$FW" -F "$OUT/raw.apk"

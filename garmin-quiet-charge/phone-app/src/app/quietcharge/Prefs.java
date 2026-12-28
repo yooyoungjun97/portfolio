@@ -25,5 +25,16 @@ final class Prefs {
 
     long lastAt() { return p.getLong("lastAt", 0); }
     int lastResult() { return p.getInt("lastResult", 0); }
-    void last(int result, long at) { p.edit().putInt("lastResult", result).putLong("lastAt", at).apply(); }
+    void last(int result, long at) {
+        SharedPreferences.Editor e = p.edit().putInt("lastResult", result).putLong("lastAt", at);
+        if (result == Outbox.OK) e.putBoolean("everOk", true);
+        e.apply();
+    }
+
+    /** 한 번이라도 시계까지 간 적이 있는지. 0.1.0에서 올라온 경우에는 마지막 결과로 안다. */
+    boolean everOk() { return p.getBoolean("everOk", lastAt() > 0 && lastResult() == Outbox.OK); }
+
+    /** 준비 단계를 모두 끝낸 적이 있는지. */
+    boolean setupDone() { return p.getBoolean("setupDone", false); }
+    void setupDone(boolean v) { p.edit().putBoolean("setupDone", v).apply(); }
 }

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#090C0E</color>
+    <color name="panel">#151B1F</color>
+    <color name="text">#F0F4F6</color>
+    <color name="sub">#95A3AD</color>
+    <color name="line">#263037</color>
+    <color name="accent">#2EC4D9</color>
+    <color name="on_accent">#03171B</color>
+    <color name="warn">#FFB547</color>
+    <color name="warn_panel">#2A2013</color>
+    <color name="strap">#1B2328</color>
+    <color name="case_edge">#55636C</color>
+    <color name="case_face">#20282D</color>
+    <color name="press">#1FFFFFFF</color>
+</resources>
