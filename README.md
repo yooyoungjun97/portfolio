@@ -6,6 +6,7 @@
 
 - `backend/` Python 3.14 + FastAPI (uv)
 - `frontend/` React + TypeScript + Vite
+- [`garmin-quiet-charge/`](garmin-quiet-charge/) 별도 프로젝트: 충전 중에는 가민 시계 알림이 울리지 않게 하는 앱
 
 ## 실행
 
