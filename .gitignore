@@ -1,25 +1,15 @@
-# 비밀값 — 절대 커밋 금지
+# 비밀값: 절대 커밋 금지
 .env
 .env.*
 !.env.example
 
-# Python
-.venv/
-__pycache__/
-*.pyc
-.pytest_cache/
-
-# DB (거래 기록은 로컬에만)
-backend/data/
+# DB, 로그
 *.db
 *.sqlite3
-
-# 도구 상태
-.omc/
-.DS_Store
-
-# 로그·개인 파일
 *.log
-logs/
+
+# 도구 상태, 개인 파일
+.omc/
 .claude/
 CLAUDE.md
+.DS_Store
